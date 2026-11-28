@@ -275,7 +275,8 @@ test("the selected multipart transaction ID counts toward the GPT-6 Plus ceiling
   const caps = { ...capabilities, proAvailable: false, extraHighAvailable: false };
   const parsed = request("");
   parsed._chatgptModelFamily = "6";
-  parsed.context.messages = [28_000, 28_000, 28_000, 26_265].map((words, timestamp) =>
+  // Leave room for the fragment-reconstruction contract while straddling the ID-dependent ceiling.
+  parsed.context.messages = [28_000, 28_000, 28_000, 26_215].map((words, timestamp) =>
     ({ role: "user", timestamp, content: "test ".repeat(words) }));
   const id = "ctx_b6088f32f1ca497eb6b50dfcab1abaca";
   const candidate = compileChatGptWebPrompt(parsed, caps, undefined, { experimentalMultipartParts: 2, multipartTransactionId: id });

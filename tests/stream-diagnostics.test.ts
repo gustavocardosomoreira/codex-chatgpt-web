@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
+import { parseChatGptServiceError, parseChatGptSizeRejection } from "../src/adapters/chatgpt-web/service-error";
 import { ChatGptStreamDiagnostics, ChatGptStreamProjection } from "../src/adapters/chatgpt-web/stream-diagnostics";
 
 const frame = (value: unknown) => `data: ${JSON.stringify(value)}\n\n`;
@@ -53,6 +54,36 @@ test("unknown context, partial frames and service errors remain explicit diagnos
   expect(JSON.stringify(projection.snapshot())).not.toContain("PRIVATE");
 });
 
+test("stream projection confirms exact size service errors once without retaining service text", () => {
+  let rejected = 0;
+  const projection = new ChatGptStreamProjection(() => { rejected += 1; });
+  const error = { error: "PRIVATE-server-error", error_code: "input_too_large", error_reason: "last_user_message",
+    request_id: "PRIVATE-request", prompt: "PRIVATE-prompt" };
+  projection.push(Buffer.from(frame(error) + frame(error)
+    + frame({ error_code: "PRIVATE-code", error_reason: "PRIVATE-reason", error: "PRIVATE-other" })
+    + frame({ error_code: "message_length_exceeds_limit", error_reason: "PRIVATE-reason" })));
+  expect(rejected).toBe(1);
+  expect(projection.snapshot()).toMatchObject({ serviceError: true, serviceErrors: [
+    { error_code: "input_too_large", error_reason: "last_user_message" },
+    { error_code: "message_length_exceeds_limit" },
+  ] });
+  expect(JSON.stringify(projection.snapshot())).not.toContain("PRIVATE");
+});
+
+test("service error parser requires the exact top-level ChatGPT size rejection shape", () => {
+  const error = { error: "PRIVATE-server-error", error_code: "input_too_large", error_reason: "last_user_message" };
+  expect(parseChatGptSizeRejection(error)).toEqual({ error_code: "input_too_large", error_reason: "last_user_message" });
+  expect(parseChatGptSizeRejection({ detail: { code: "message_length_exceeds_limit", message: "PRIVATE" } }))
+    .toEqual({ error_code: "message_length_exceeds_limit" });
+  for (const value of [null, [], "PRIVATE", { error_code: "PRIVATE", error_reason: "last_user_message" },
+    { detail: { code: "input_too_large" }, error: "PRIVATE", error_reason: "last_user_message" },
+    { v: error }, { message: error }, { error_code: "input_too_large", error_reason: "last_user_message" },
+  ]) {
+    expect(parseChatGptSizeRejection(value)).toBeUndefined();
+    expect(JSON.stringify(parseChatGptServiceError(value)) ?? "").not.toContain("PRIVATE");
+  }
+});
+
 test("oversized frames are discarded and observation remains bounded across many messages", () => {
   const projection = new ChatGptStreamProjection();
   projection.push(Buffer.from("data: " + "x".repeat(260_000)));
@@ -103,6 +134,40 @@ test("CDP observes only owned POSTs after Send and retains DONE across a subsequ
   request("after-dispose");
   await observer.dispose();
   expect(reports).toHaveLength(1);
+});
+
+test("owned HTTP 200 SSE confirms size rejection before the stream aborts", async () => {
+  const reports: any[] = [];
+  let rejected = 0;
+  const session = new EventEmitter() as any;
+  session.send = async (method: string) => method === "Page.getFrameTree"
+    ? { frameTree: { frame: { id: "main" } } }
+    : method === "Network.streamResourceContent" ? { bufferedData: "" } : {};
+  session.detach = async () => {};
+  const observer = new ChatGptStreamDiagnostics(value => reports.push(value), () => { rejected += 1; });
+  await observer.attach({ context: () => ({ newCDPSession: async () => session }) } as any);
+  observer.begin();
+  session.emit("Network.requestWillBeSent", { requestId: "owned", frameId: "main",
+    request: { method: "POST", url: "https://chatgpt.com/backend-api/f/conversation" } });
+  session.emit("Network.responseReceived", { requestId: "owned",
+    response: { status: 200, mimeType: "text/event-stream" } });
+  await new Promise(resolve => setImmediate(resolve));
+  const error = frame({ error: "PRIVATE-server-error", error_code: "input_too_large", error_reason: "last_user_message" });
+  session.emit("Network.dataReceived", { requestId: "owned",
+    data: Buffer.from(error.slice(0, -1)).toString("base64") });
+  expect(rejected).toBe(0);
+  session.emit("Network.dataReceived", { requestId: "owned",
+    data: Buffer.from(error.slice(-1)).toString("base64") });
+  expect(rejected).toBe(1);
+  session.emit("Network.dataReceived", { requestId: "owned", data: Buffer.from(error).toString("base64") });
+  expect(rejected).toBe(1);
+  session.emit("Network.loadingFailed", { requestId: "owned", canceled: true, errorText: "net::ERR_ABORTED" });
+  await new Promise(resolve => setImmediate(resolve));
+  expect(reports).toHaveLength(1);
+  expect(reports[0]).toMatchObject({ terminal: "aborted", networkError: "net::ERR_ABORTED",
+    serviceErrors: [{ error_code: "input_too_large", error_reason: "last_user_message" }] });
+  expect(JSON.stringify(reports)).not.toContain("PRIVATE");
+  await observer.dispose();
 });
 
 test("unsupported observation does not fail the browser task or claim a successful capture", async () => {

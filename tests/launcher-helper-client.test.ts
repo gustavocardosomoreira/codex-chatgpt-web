@@ -5,6 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ChatGptCompactionHandoffAccepted, ChatGptWebAdapterError } from "../src/adapters/chatgpt-web/adapter-error";
 import { LauncherBrowserHelperClient } from "../src/adapters/chatgpt-web/launcher-helper-client";
+import { runWithMessageLimitRecovery, type ChatGptMessageLimits } from "../src/adapters/chatgpt-web/message-limit-recovery";
+import { compileBiggerContextPrompt } from "../src/adapters/chatgpt-web/usage";
+import { parseRequest } from "../src/responses/parser";
 import type { BrowserTurn, ResolvedBrowserConfig } from "../src/adapters/chatgpt-web/browser-worker";
 import { LAUNCHER_BROWSER_HOST_KIND, LAUNCHER_BROWSER_IDLE_URL } from "../src/launcher-browser-host";
 
@@ -12,6 +15,121 @@ const roots: string[] = [];
 afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
+
+test.each([false, true])("size recovery crosses real IPC, including a second rejection after six parts (large=%s)", async large => {
+  const root = mkdtempSync(join(tmpdir(), "codex-helper-size-recovery-"));
+  roots.push(root);
+  const helper = join(root, "helper.ts");
+  writeFileSync(helper, `
+    import { ChatGptBrowserWorker } from ${JSON.stringify(new URL("../src/adapters/chatgpt-web/browser-worker.ts", import.meta.url).href)};
+    import { ChatGptWebAdapterError } from ${JSON.stringify(new URL("../src/adapters/chatgpt-web/adapter-error.ts", import.meta.url).href)};
+    import { formatChatGptWebMultipartStage, formatChatGptWebMultipartCommit } from ${JSON.stringify(new URL("../src/adapters/chatgpt-web/prompt.ts", import.meta.url).href)};
+    import { measureChatGptWebTransport } from ${JSON.stringify(new URL("../src/adapters/chatgpt-web/input-tokens.ts", import.meta.url).href)};
+    import { createHash } from "node:crypto";
+    let attempts = 0;
+    let originalRecordsHash;
+    const recordsHash = records => createHash("sha256").update(JSON.stringify(records)).digest("hex");
+    ChatGptBrowserWorker.prototype.run = async function(turn) {
+      attempts++;
+      await turn.onPreparedSelected(false);
+      const prepared = await turn.prepare();
+      if (attempts === 1) {
+        if (${large}) {
+          if (prepared.multipart?.parts.length !== 2) throw new Error("Expected initial two-part prompt");
+          originalRecordsHash = recordsHash(prepared.multipart.parts.flatMap(part => JSON.parse(part).records));
+        } else if (prepared.multipart) throw new Error("Expected initial inline prompt");
+        throw new ChatGptWebAdapterError("Observed HTTP 413", {
+          status: 400, errorType: "invalid_request_error", code: "context_length_exceeded",
+          retryable: false, inputRejected: true,
+          rejectedMessageSize: ${JSON.stringify(large ? { chars: 257249, tokens: 70837 } : { chars: 208008, tokens: 56746 })},
+        });
+      }
+      if (${large} && attempts === 2) {
+        if (prepared.multipart?.parts.length !== 6) throw new Error("Expected first retry in six parts");
+        throw new ChatGptWebAdapterError("Observed final-part HTTP 413", {
+          status: 400, errorType: "invalid_request_error", code: "context_length_exceeded",
+          retryable: false, inputRejected: true,
+          rejectedMessageSize: { chars: 123691, tokens: 36757 },
+        });
+      }
+      if (attempts !== ${large ? 3 : 2} || !turn.traceId.endsWith(${JSON.stringify(large ? "_size2" : "_size1")})) throw new Error("Unexpected retry");
+      if (turn.conversationKey || turn.retainConversation || turn.prepareResume) throw new Error("Retry reused rejected conversation");
+      if (!prepared.multipart) throw new Error("Retry failed to switch to multipart");
+      if (${large} && prepared.multipart.parts.length <= 6) throw new Error("Recovery remained limited to six uploads");
+      const transactionId = "ctx_0123456789abcdef0123456789abcdef";
+      for (let index = 0; index < prepared.multipart.parts.length; index++) {
+        const text = index === prepared.multipart.parts.length - 1
+          ? formatChatGptWebMultipartCommit(prepared.multipart, transactionId)
+          : formatChatGptWebMultipartStage(prepared.multipart.parts[index], transactionId, index + 1, prepared.multipart.parts.length).text;
+        if (text.length > ${large ? 80399 : 135205}) throw new Error("Retry exceeded learned character limit");
+      }
+      const transport = measureChatGptWebTransport(prepared, turn.modelId);
+      if (Math.max(transport.finalMessageTokens, transport.maxStageMessageTokens) > ${large ? 23892 : 36884}) throw new Error("Retry exceeded learned token limit");
+      if (${large}) {
+        const fragments = new Map();
+        const records = [];
+        for (const record of prepared.multipart.parts.flatMap(part => JSON.parse(part).records)) {
+          if (record.kind !== "record_fragment") { records.push(record); continue; }
+          let group = fragments.get(record.record_index);
+          if (!group) { group = []; fragments.set(record.record_index, group); records.push(group); }
+          group.push(record);
+        }
+        const restored = records.map(record => Array.isArray(record)
+          ? JSON.parse(record.sort((a,b) => a.fragment_index - b.fragment_index).map(fragment => fragment.json).join("")) : record);
+        if (recordsHash(restored) !== originalRecordsHash) throw new Error("Canonical context changed during recovery");
+      }
+      turn.onTextDelta("Recovered through IPC");
+      return "Recovered through IPC";
+    };
+    await import(${JSON.stringify(new URL("../src/adapters/chatgpt-web/browser-helper-main.ts", import.meta.url).href)});
+  `);
+  const descriptorPath = join(root, "launcher.json");
+  writeFileSync(descriptorPath, JSON.stringify({
+    version: 3, kind: LAUNCHER_BROWSER_HOST_KIND, profile: "production", pid: process.pid,
+    endpoint: "http://127.0.0.1:39001",
+    control: { endpoint: "http://127.0.0.1:39002", token: "launcher-control-token-0123456789abcdefghijklmnop" },
+    helper: { executable: process.execPath, script: helper },
+    partition: "persist:codex-web-gpt-chatgpt", idleUrl: LAUNCHER_BROWSER_IDLE_URL,
+    surfaceId: "launcher_surface_id_0123456789AB",
+    surfaceTargets: { launcher_surface_id_0123456789AB: "native-owned-target" },
+    createdAt: new Date().toISOString(),
+  }));
+  const client = new LauncherBrowserHelperClient({
+    appName: "Codex Native2", browserHost: "launcher", browserHostDescriptorPath: descriptorPath,
+    browserHelperScriptPath: helper, storageStatePath: join(root, "unused-state.json"),
+    chromeExecutablePath: join(root, "unused-chrome"), turnTimeoutMs: 60_000,
+    headed: true, autoApproveToolCalls: false, useTemporaryChats: true,
+  });
+  const capabilities = { localToolsEnabled: false, solAvailable: true, extraHighAvailable: false, proAvailable: false };
+  const parsed = parseRequest({ model: "gpt-5.6-sol", reasoning: { effort: "high" },
+    input: large
+      ? Array.from({ length: 128 }, (_, index) => ({ type: "message", role: "user", content: `PRESERVE_RECORD_${index} ` + "a b c ".repeat(370) }))
+      : [{ type: "message", role: "user", content: "PRESERVE_ALL_DATA " + "padding ".repeat(24_000) }],
+  });
+  parsed._chatgptModelFamily = "5.6";
+  let messageLimits: ChatGptMessageLimits | undefined;
+  const deltas: string[] = [];
+  const preparedParts: number[] = [];
+  try {
+    const result = await runWithMessageLimitRecovery({
+      traceId: "abcdef654321", modelId: parsed.modelId, modelFamily: "5.6", reasoning: "high", capabilities,
+      conversationKey: "a".repeat(64), retainConversation: true,
+      prepareResume: async () => ({ text: "suffix", images: [], release() {} }),
+      prepare: async () => {
+        const compiled = compileBiggerContextPrompt(parsed, capabilities, undefined, { messageLimits });
+        preparedParts.push(compiled.multipart?.parts.length ?? 1);
+        return { ...compiled, release() {} };
+      },
+      onTextDelta: text => { deltas.push(text); },
+    }, turn => client.run(turn), limits => { messageLimits = limits; });
+    expect(result).toBe("Recovered through IPC");
+    expect(messageLimits).toEqual(large ? { chars: 80399, tokens: 23892 } : { chars: 135205, tokens: 36884 });
+    if (large) expect(preparedParts).toEqual([2, 6, 8]);
+    expect(deltas).toEqual(["Recovered through IPC"]);
+  } finally {
+    await client.close();
+  }
+}, 30_000);
 
 test.each([[false, false], [false, true], [true, false], [true, true]])("helper verification preserves Temporary Chat=%s and discards retired saved-chat=%s", async (useTemporaryChats, useSavedChats) => {
   const root = mkdtempSync(join(tmpdir(), "codex-verification-chat-mode-"));

@@ -485,7 +485,10 @@ export class ChatGptSubmissionRejectionObserver {
   private sizeError(): ChatGptWebAdapterError {
     return new ChatGptWebAdapterError(
       "ChatGPT rejected this message because it exceeds the selected mode's input-size limit. Reduce the context or compact with another model before retrying.",
-      { status: 400, errorType: "invalid_request_error", code: "context_length_exceeded", retryable: false },
+      {
+        status: 400, errorType: "invalid_request_error", code: "context_length_exceeded",
+        retryable: false, inputRejected: true,
+      },
     );
   }
 
@@ -4824,9 +4827,16 @@ export class ChatGptBrowserWorker {
     const originalAbortSignal = turn.abortSignal;
     const rejectionAbort = new AbortController();
     const submissionRejection = new ChatGptSubmissionRejectionObserver(error => rejectionAbort.abort(error));
+    let submittedMessageSize: { chars: number; tokens: number } | undefined;
     const streamDiagnostics = new ChatGptStreamDiagnostics(state => {
       console.info(`[chatgpt-web] stream_lifecycle ${JSON.stringify({ traceId: turn.traceId, ...state })}`);
-    });
+    }, () => rejectionAbort.abort(new ChatGptWebAdapterError(
+      "ChatGPT rejected this message because it exceeds the selected mode's input-size limit. Reduce the context or compact with another model before retrying.",
+      {
+        status: 400, errorType: "invalid_request_error", code: "context_length_exceeded",
+        retryable: false, inputRejected: true,
+      },
+    )));
     let lastGenerationProgress = 0;
     const generation = {
       active: () => submissionRejection.hasActiveResponse(),
@@ -5113,6 +5123,7 @@ export class ChatGptBrowserWorker {
               undefined,
               { onSubmitted: recordStageUsage, onSendActivated: async () => {
                 await this.assertSelectedEffort(page, mode);
+                submittedMessageSize = { chars: stage.text.length, tokens: stageMessageTokens[index]! };
                 submissionRejection.begin(page);
                 streamDiagnostics.begin();
                 await submissionRejection.captureAlertBaseline();
@@ -5293,6 +5304,7 @@ export class ChatGptBrowserWorker {
               estimatedMessageTokens: finalMessageTokens,
               estimatedInputTokens, proAvailable: browserCapabilities.proAvailable,
             })}`);
+            submittedMessageSize = { chars: finalPrompt.length, tokens: finalMessageTokens };
             submissionRejection.begin(page);
             streamDiagnostics.begin();
             await submissionRejection.captureAlertBaseline();
@@ -5658,6 +5670,9 @@ export class ChatGptBrowserWorker {
         `[chatgpt-web] browser turn ${turn.traceId} failed:`
         + ` ${redactChatGptUiDiagnostic(error instanceof Error ? error.message : String(error))}`,
       );
+      if (error instanceof ChatGptWebAdapterError && error.inputRejected && submittedMessageSize) {
+        error.rejectedMessageSize ??= submittedMessageSize;
+      }
       if (diagnosticPage && !diagnosticPage.isClosed()) {
         await diagnostics.capture(diagnosticPage, "turn-failed", error);
       }

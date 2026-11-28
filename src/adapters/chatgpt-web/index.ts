@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { resolve } from "node:path";
-import { isChatGptWebZeroRiskBackendModel } from "../../chatgpt-web-models";
+import { isChatGptWebZeroRiskBackendModel, supportsChatGptWebBiggerContext } from "../../chatgpt-web-models";
+import { runWithMessageLimitRecovery, type ChatGptMessageLimits } from "./message-limit-recovery";
 import { defaultBrokerEndpoint, expandUserPath, resolveBrokerEndpoint } from "../../config";
 import {
   cancelLauncherManualTurn,
@@ -478,11 +479,21 @@ export function createChatGptWebAdapter(
         await releaseLauncherRetainedConversation(retainedLauncherDescriptor, conversationKey);
       }
       : undefined;
+    const messageLimitRecoveryEnabled = experimentalBiggerContext && !manualRequest
+      && supportsChatGptWebBiggerContext(
+        parsed.modelId,
+        resolveChatGptWebModelMode(parsed.modelId, parsed.options.reasoning, turnCapabilities).effort,
+        parsed._chatgptModelFamily,
+      );
+    let messageLimits: ChatGptMessageLimits | undefined;
+    const runBrowser = (turn: Parameters<typeof worker.run>[0]) => messageLimitRecoveryEnabled
+      ? runWithMessageLimitRecovery(turn, next => worker.run(next), limits => { messageLimits = limits; })
+      : worker.run(turn);
     const preparePrompt = (input: CodexParsedRequest, transactionId?: string, turnToken?: string) => {
       const compile = experimentalBiggerContext ? compileBiggerContextPrompt : compileChatGptWebPrompt;
       return compile(input, turnCapabilities, turnToken, {
         appName: worker.appName, includeContextTokenBreakdown: true, captureLunaCheckpoint, experimentalSkillAttachments,
-        multipartTransactionId: transactionId,
+        multipartTransactionId: transactionId, messageLimits,
       });
     };
     if (captureLunaCheckpoint) {
@@ -725,7 +736,7 @@ export function createChatGptWebAdapter(
         ...preparePrompt(input, transactionId),
         release: () => {},
       });
-      const browserTurn = cancellableBrowserTurn(finalizeCheckpoint(worker.run({
+      const browserTurn = cancellableBrowserTurn(finalizeCheckpoint(runBrowser({
         traceId,
         modelId: parsed.modelId,
         reasoning: parsed.options.reasoning,
@@ -788,7 +799,7 @@ export function createChatGptWebAdapter(
         throw error;
       }
     };
-    const browserTurn = cancellableBrowserTurn(trackBrowserOwner(finalizeCheckpoint(worker.run({
+    const browserTurn = cancellableBrowserTurn(trackBrowserOwner(finalizeCheckpoint(runBrowser({
       traceId,
       modelId: parsed.modelId,
       reasoning: parsed.options.reasoning,

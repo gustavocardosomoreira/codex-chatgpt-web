@@ -292,7 +292,8 @@ export function resolveChatGptWebMultipartContextWindow(
 ): number {
   const { contextWindow } = resolveChatGptWebContextLimits(model, effort, { ...capabilities, experimentalBiggerContext: true }, family);
   const oneMessageWindow = resolveChatGptWebMessageTokenBudget(model, effort, capabilities) + CHATGPT_WEB_PLATFORM_RESERVE_TOKENS + 1;
-  return Math.min(contextWindow, oneMessageWindow * parts);
+  // Recovery may use more physical uploads, but keeps the original six-part total ceiling.
+  return Math.min(contextWindow, oneMessageWindow * Math.min(parts, 6));
 }
 
 /** Keep repeated Plus Instant uploads within the ordinary pre-compaction input target. */

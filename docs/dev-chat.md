@@ -113,7 +113,11 @@ requests use two or six messages. The bridge checks the formatted messages, atta
 total context for the selected model before sending. The final part starts the task. Codex uses
 the model catalog’s separate threshold to decide when to request compaction.
 
-Each stage contains complete semantic records, never a raw JSON string cut in the middle. The model
+Normal stages contain complete semantic records. After a confirmed message-size rejection,
+recovery can encode oversized records as ordered JSON fragments and use up to 24 physical messages,
+while keeping the same total context ceiling. It retries at most three times on fresh conversations
+with progressively smaller per-message budgets, only before task output or tool work.
+The model
 must return an exact transaction-bound SHA-256 acknowledgement before the next part is sent.
 Images, the MCP connector, and the private `turn_token` are attached only to the final part.
 In Full/MCP mode, compaction does not replay the expanded history into an unrelated summarizer. If

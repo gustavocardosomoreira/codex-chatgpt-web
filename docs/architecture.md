@@ -193,6 +193,15 @@ effort and attachment references remain unchanged. A request that fits inline us
 messages within the model family’s total context limit. The model catalog sets the threshold
 for automatic compaction separately.
 
+With Bigger Context enabled, a confirmed rejection of the submitted message's size can trigger up
+to three retries before any task output or tool work. Each retry starts a fresh conversation,
+reduces the previous per-message budget to at most 65% of the rejected message's size, and
+recompiles the complete canonical context. Recovery can use 8, 10, 12, 16 or 24 physical messages
+when two or six cannot fit. This never increases the existing six-part total context ceiling.
+Oversized records are encoded as ordered JSON fragments with reconstruction instructions in the
+final commit. Learned limits last only for the current request; cancellation, output, tool work,
+unconfirmed errors, exhausted retries or inability to fit the total context stop recovery.
+
 In Full mode, routed compaction v1/v2 uses the exact retained source agent and a one-shot MCP control
 capability that accepts only the bound checkpoint; it cannot claim or invoke the ordinary Codex tool
 environment. Zero Risk always advertises a fixed three-times compaction interval without enabling

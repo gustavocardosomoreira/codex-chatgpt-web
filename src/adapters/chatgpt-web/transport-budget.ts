@@ -10,6 +10,7 @@ import {
   type ChatGptWebModelFamily,
 } from "../../chatgpt-web-models";
 import { ChatGptWebAdapterError } from "./adapter-error";
+import type { ChatGptMessageLimits } from "./message-limit-recovery";
 import { measureChatGptWebTransport } from "./input-tokens";
 import {
   CHATGPT_WEB_LUNA_MODEL_ID, CHATGPT_WEB_MODEL_ID, chatGptWebStagingEfforts, resolveChatGptWebModelMode,
@@ -87,7 +88,7 @@ export function assertChatGptWebMultipartInputWithinLimits(
   modelFamily?: ChatGptWebModelFamily,
 ): void {
   if (!isChatGptWebMultipartPartCount(partCount)) {
-    throw new Error("Bigger Context requires two or six context parts");
+    throw new Error("Bigger Context requires a supported context part count");
   }
   if (modelId !== CHATGPT_WEB_MODEL_ID && modelId !== CHATGPT_WEB_LUNA_MODEL_ID) {
     throw new Error(`ChatGPT Bigger Context limit is not defined for model: ${modelId}`);
@@ -149,7 +150,7 @@ export function assertChatGptWebMultipartInputWithinLimits(
   }
   const experimentalContextWindow = resolveChatGptWebMultipartContextWindow(modelId, effort, capabilities, partCount, modelFamily);
   if (estimatedInputTokens < experimentalContextWindow) return;
-  const partLabel = partCount === 2 ? "two-part" : "six-part";
+  const partLabel = partCount === 2 ? "two-part" : partCount === 6 ? "six-part" : `${partCount}-part`;
   throw new ChatGptWebAdapterError(
     `This Bigger Context transaction is estimated at ${estimatedInputTokens.toLocaleString("en-US")} input tokens, which exceeds its experimental ${experimentalContextWindow.toLocaleString("en-US")}-token ${partLabel} ceiling. Run /compact, then retry.`,
     { status: 400, errorType: "invalid_request_error", code: "context_length_exceeded", retryable: false },
@@ -186,9 +187,20 @@ export function resolveChatGptWebMultipartStagingMode(
 export function checkChatGptWebTransport(
   compiled: CompiledChatGptWebPrompt, modelId: string, mode: ChatGptWebModelMode,
   caps: ChatGptWebCapabilities, family?: ChatGptWebModelFamily, transactionId?: string,
+  messageLimits?: ChatGptMessageLimits,
 ) {
   const transport = measureChatGptWebTransport(compiled, modelId, transactionId);
   const { estimatedInputTokens, finalMessageTokens, finalPrompt, maxMessageChars, maxStageMessageTokens, maxStageChars } = transport;
+  if (messageLimits
+    && (maxMessageChars > messageLimits.chars
+      || Math.max(maxStageMessageTokens, finalMessageTokens) > messageLimits.tokens)) {
+    throw new ChatGptWebAdapterError("The complete request exceeds the learned per-message upload limits.", {
+      status: 400,
+      errorType: "invalid_request_error",
+      code: "chatgpt_message_transport_capacity_exceeded",
+      retryable: false,
+    });
+  }
   if (!compiled.multipart) {
     assertChatGptWebInputWithinLimits(estimatedInputTokens, finalMessageTokens, modelId, mode.effort, caps, maxMessageChars, family);
     return { ...transport, stagingMode: mode };

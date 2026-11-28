@@ -6,6 +6,7 @@ import type { CodexParsedRequest, CodexUsage } from "../../types";
 import { estimateCompiledChatGptWebInputTokens } from "./input-tokens";
 import {
   CHATGPT_BIGGER_CONTEXT_PARTS,
+  CHATGPT_RECOVERY_MULTIPART_PART_COUNTS,
   compileChatGptWebPrompt,
   type CompiledChatGptWebPrompt,
   type CompileChatGptWebPromptOptions,
@@ -64,20 +65,25 @@ export function compileBiggerContextPrompt(
   if (!supportsChatGptWebBiggerContext(parsed.modelId, mode.effort, parsed._chatgptModelFamily)) {
     return compileChatGptWebPrompt(parsed, capabilities, turnToken, options);
   }
+  const partCounts = [undefined, 2, CHATGPT_BIGGER_CONTEXT_PARTS,
+    ...(options.messageLimits ? CHATGPT_RECOVERY_MULTIPART_PART_COUNTS : []),
+  ] as const;
   let twoPartProUpload: CompiledChatGptWebPrompt | undefined;
-  for (const parts of [undefined, 2, CHATGPT_BIGGER_CONTEXT_PARTS] as const) {
+  for (const parts of partCounts) {
     // Luna only supports a separate native compaction request over multipart transport.
     if (!parts && parsed._compactionRequest && parsed.modelId === CHATGPT_WEB_LUNA_MODEL_ID) continue;
-    const largest = parts === CHATGPT_BIGGER_CONTEXT_PARTS;
+    const largest = parts === partCounts.at(-1);
     try {
       const compiled = compileChatGptWebPrompt(parsed, capabilities, turnToken, {
-        ...options, experimentalMultipartParts: parts, requireCompleteHistory: !largest || !!twoPartProUpload,
+        ...options, experimentalMultipartParts: parts,
+        requireCompleteHistory: Boolean(options.messageLimits) || !largest || !!twoPartProUpload,
       });
       // Usage describes canonical history even when the retained chat only sends its latest tool
       // results. A submission must pass preflight for every size, including the largest.
       if (!largest || purpose === "submit" || twoPartProUpload) {
         const { stagingMode } = checkChatGptWebTransport(
           compiled, parsed.modelId, mode, capabilities, parsed._chatgptModelFamily, options.multipartTransactionId,
+          options.messageLimits,
         );
         // #1020: prefer smaller uploads when compaction would otherwise stage at Pro.
         // Keep the verified two-part plan if six parts cannot carry every record at a lower effort.
@@ -89,7 +95,8 @@ export function compileBiggerContextPrompt(
       }
       return compiled;
     } catch (error) {
-      if (!(error instanceof ChatGptWebAdapterError && error.code === "context_length_exceeded")) throw error;
+      if (!(error instanceof ChatGptWebAdapterError
+        && ["context_length_exceeded", "chatgpt_message_transport_capacity_exceeded"].includes(error.code))) throw error;
       if (twoPartProUpload) return twoPartProUpload;
       if (largest) throw error;
     }

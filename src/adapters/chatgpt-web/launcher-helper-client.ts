@@ -42,6 +42,8 @@ type HelperMessage =
       errorType?: string;
       code?: string;
       retryable?: boolean;
+      inputRejected?: boolean;
+      rejectedMessageSize?: { chars: number; tokens: number };
     };
 
 function parseHelperMessage(line: string): HelperMessage {
@@ -147,10 +149,16 @@ function parseHelperMessage(line: string): HelperMessage {
     const errorType = message.errorType;
     const code = message.code;
     const retryable = message.retryable;
+    const inputRejected = message.inputRejected;
+    const size = message.rejectedMessageSize;
+    const rejectedMessageSize = size && typeof size === "object" && !Array.isArray(size)
+      ? size as Record<string, unknown> : undefined;
     const structured = status !== undefined
       || errorType !== undefined
       || code !== undefined
-      || retryable !== undefined;
+      || retryable !== undefined
+      || inputRejected !== undefined
+      || size !== undefined;
     if (typeof errorMessage !== "string"
       || (errorName !== undefined && typeof errorName !== "string")
       || (structured && (
@@ -162,6 +170,12 @@ function parseHelperMessage(line: string): HelperMessage {
         || typeof code !== "string"
         || !code
         || typeof retryable !== "boolean"
+        || (inputRejected !== undefined && typeof inputRejected !== "boolean")
+        || (size !== undefined && (
+          inputRejected !== true || !rejectedMessageSize
+          || !Number.isSafeInteger(rejectedMessageSize.chars) || (rejectedMessageSize.chars as number) <= 0
+          || !Number.isSafeInteger(rejectedMessageSize.tokens) || (rejectedMessageSize.tokens as number) <= 0
+        ))
       ))) {
       throw new Error("Launcher browser helper error payload is invalid");
     }
@@ -175,6 +189,11 @@ function parseHelperMessage(line: string): HelperMessage {
         errorType: errorType as string,
         code: code as string,
         retryable: retryable as boolean,
+        ...(inputRejected !== undefined ? { inputRejected: inputRejected as boolean } : {}),
+        ...(rejectedMessageSize ? { rejectedMessageSize: {
+          chars: rejectedMessageSize.chars as number,
+          tokens: rejectedMessageSize.tokens as number,
+        } } : {}),
       } : {}),
     };
   }
@@ -576,6 +595,8 @@ export class LauncherBrowserHelperClient {
           errorType: message.errorType!,
           code: message.code!,
           retryable: message.retryable!,
+          inputRejected: message.inputRejected,
+          rejectedMessageSize: message.rejectedMessageSize,
         })
         : message.name === "AbortError"
           ? new DOMException(message.message, "AbortError")
