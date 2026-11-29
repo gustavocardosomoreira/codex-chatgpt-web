@@ -1,6 +1,7 @@
+import { Database } from "bun:sqlite";
 import { chmodSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { atomicWriteFile, getConfigDir } from "../config";
+import { getConfigDir } from "../config";
 
 const MAX_STORED_RESPONSES = 1_000;
 const RESPONSE_TTL_MS = 60 * 60 * 1_000;
@@ -22,6 +23,9 @@ interface StoredResponseState {
 }
 
 const states = new Map<string, StoredResponseState>();
+// Object identity changes only on replacement; unchanged rows never need serialization or writes.
+const persisted = new Map<string, StoredResponseState>();
+let persistedPath: string | undefined;
 let storedResponseBytes = 0;
 
 /** The ONLY size computation: approximate entry weight from its items payload. */
@@ -65,39 +69,117 @@ function now(): number {
 }
 
 function snapshotPath(): string {
-  return join(getConfigDir(), "responses-state.json");
+  return join(getConfigDir(), "responses-state.sqlite");
 }
 
-/**
- * Best-effort disk snapshot so previous_response_id chains survive a proxy restart (the
- * dominant expansion-miss cause: an in-memory-only store dies with the process, and the next
- * chained turn then reaches the upstream as a naked delta). Load is lazy on first store access;
- * persistence is debounced + unref'd so the hot path never blocks and the process can exit.
- * Every disk failure is swallowed — the snapshot is a cache, not a source of truth.
- */
+function legacyEntries(path: string): Array<[string, StoredResponseState]> {
+  const raw = JSON.parse(readFileSync(path, "utf-8")) as { version?: unknown; states?: unknown };
+  if (raw.version !== 1 || !Array.isArray(raw.states)) throw new Error("Invalid legacy response state");
+  const entries: Array<[string, StoredResponseState]> = [];
+  for (const entry of raw.states) {
+    if (!Array.isArray(entry) || entry.length !== 2) continue;
+    const [id, state] = entry as [unknown, unknown];
+    if (typeof id !== "string" || !state || typeof state !== "object") continue;
+    const rec = state as StoredResponseState;
+    if (typeof rec.createdAt !== "number" || !Array.isArray(rec.items)) continue;
+    entries.push([id, { createdAt: rec.createdAt, items: rec.items }]);
+  }
+  return entries;
+}
+
+function entrySize(id: string, state: StoredResponseState): number {
+  return JSON.stringify([id, { createdAt: state.createdAt, items: [] }]).length - 2 + (state.sizeBytes ?? 0);
+}
+
+/** Reconcile all writers' rows while holding the write transaction, not just this process's cache. */
+function pruneSnapshot(db: Database): void {
+  db.query("DELETE FROM responses WHERE created_at < ?").run(now() - RESPONSE_TTL_MS);
+  db.query("DELETE FROM responses WHERE rowid IN (SELECT rowid FROM responses ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?)").run(MAX_STORED_RESPONSES);
+  db.query(`DELETE FROM responses WHERE id IN (
+    SELECT id FROM (SELECT id, SUM(size_bytes) OVER (ORDER BY created_at DESC, rowid DESC) AS total FROM responses)
+    WHERE total > ?
+  )`).run(SNAPSHOT_TOTAL_MAX_BYTES);
+}
+
+function openSnapshot(path: string): Database {
+  const directory = dirname(path);
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  try { chmodSync(directory, 0o700); } catch { /* Windows ACLs are managed by the installer. */ }
+  const db = new Database(path);
+  try {
+    try { chmodSync(path, 0o600); } catch { /* best-effort */ }
+    db.exec("PRAGMA busy_timeout = 1000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+    const schemaVersion = () => db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version;
+    const version = schemaVersion();
+    if (version === 0) db.transaction(() => {
+      const version = schemaVersion();
+      if (version !== 0) return;
+      db.exec("CREATE TABLE IF NOT EXISTS responses (id TEXT PRIMARY KEY, created_at INTEGER NOT NULL, items TEXT NOT NULL, size_bytes INTEGER NOT NULL)");
+      db.exec("CREATE TABLE IF NOT EXISTS cache_meta (key TEXT PRIMARY KEY)");
+      db.exec("PRAGMA user_version = 1");
+    }).immediate();
+    else if (version === 1) db.transaction(() => {
+      const columns = db.query<{ name: string }, []>("PRAGMA table_info(responses)").all().map(column => column.name);
+      if (!columns.includes("size_bytes")) {
+        db.exec("ALTER TABLE responses ADD COLUMN size_bytes INTEGER NOT NULL DEFAULT 0");
+        const updateSize = db.query("UPDATE responses SET size_bytes = ? WHERE id = ?");
+        for (const row of db.query<{ id: string; created_at: number; items: string }, []>("SELECT id, created_at, items FROM responses").all()) {
+          const items: unknown = JSON.parse(row.items);
+          if (Array.isArray(items)) updateSize.run(entrySize(row.id, { createdAt: row.created_at, items, sizeBytes: JSON.stringify(items).length }), row.id);
+        }
+      }
+      db.exec("CREATE TABLE IF NOT EXISTS cache_meta (key TEXT PRIMARY KEY)");
+    }).immediate();
+    else throw new Error("Unsupported response state database version");
+    // Commit the marker only with a successful import. A failed legacy read must neither
+    // lose the old cache nor prevent newly completed responses from reaching SQLite.
+    const imported = db.query("SELECT key FROM cache_meta WHERE key = 'legacy_imported'");
+    if (!imported.get()) try { db.transaction(() => {
+      if (imported.get()) return;
+      const insert = db.query("INSERT OR IGNORE INTO responses (id, created_at, items, size_bytes) VALUES (?, ?, ?, ?)");
+      const legacyPath = join(directory, "responses-state.json");
+      if (existsSync(legacyPath)) {
+        for (const [id, state] of legacyEntries(legacyPath)) {
+          const items = JSON.stringify(state.items);
+          const size = entrySize(id, { ...state, sizeBytes: items.length });
+          if (size <= SNAPSHOT_ENTRY_MAX_BYTES) insert.run(id, state.createdAt, items, size);
+        }
+      }
+      pruneSnapshot(db);
+      db.exec("INSERT INTO cache_meta (key) VALUES ('legacy_imported')");
+    }).immediate(); } catch { /* keep using SQLite and retry the legacy import on the next open */ }
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
+/** Load lazily so previous_response_id chains survive restarts. Disk failures are best-effort. */
 function ensureLoaded(): void {
   if (loaded) return;
   loaded = true;
+  let db: Database | undefined;
   try {
     const path = snapshotPath();
-    if (!existsSync(path)) return;
-    const raw = JSON.parse(readFileSync(path, "utf-8")) as { version?: unknown; states?: unknown };
-    if (raw.version !== 1 || !Array.isArray(raw.states)) return;
-    for (const entry of raw.states) {
-      if (!Array.isArray(entry) || entry.length !== 2) continue;
-      const [id, state] = entry as [unknown, unknown];
-      if (typeof id !== "string" || !state || typeof state !== "object") continue;
-      const rec = state as StoredResponseState;
-      if (typeof rec.createdAt !== "number" || !Array.isArray(rec.items)) continue;
-      // Recompute sizes locally while loading; persisted sizeBytes is never trusted.
-      setEntry(id, {
-        createdAt: rec.createdAt,
-        items: rec.items,
-      });
+    db = openSnapshot(path);
+    const rows = db.query<{ id: string; created_at: number; items: string }, []>(
+      "SELECT id, created_at, items FROM responses ORDER BY created_at, rowid",
+    ).all();
+    for (const row of rows) {
+      try {
+        const items: unknown = JSON.parse(row.items);
+        if (!Array.isArray(items)) continue;
+        setEntry(row.id, { createdAt: row.created_at, items });
+        persisted.set(row.id, states.get(row.id)!);
+      } catch { /* skip malformed cache rows */ }
     }
+    persistedPath = path;
     pruneResponses();
   } catch {
     /* missing/corrupt snapshot: start empty */
+  } finally {
+    try { db?.close(); } catch { /* best-effort */ }
   }
 }
 
@@ -107,29 +189,40 @@ function persistNow(path: string): void {
     persistTimer = null;
   }
   pendingPersistPath = null;
+  let db: Database | undefined;
   try {
-    const entries: [string, StoredResponseState][] = [];
+    const entries = new Map<string, StoredResponseState>();
     let total = 0;
     // Newest-first so the most recent chains survive both caps.
-    for (const entry of [...states].reverse()) {
-      // sizeBytes is in-memory accounting only; keep it out of the disk snapshot.
-      const [id, state] = entry;
-      const { sizeBytes: _sizeBytes, ...persistable } = state;
-      const persistEntry: [string, StoredResponseState] = [id, persistable];
-      const size = JSON.stringify(persistEntry).length;
+    for (const [id, state] of [...states].reverse()) {
+      // Reuse the measured payload size instead of serializing every cached conversation.
+      const size = entrySize(id, state);
       if (size > SNAPSHOT_ENTRY_MAX_BYTES) continue;
       if (total + size > SNAPSHOT_TOTAL_MAX_BYTES) break;
       total += size;
-      entries.push(persistEntry);
+      entries.set(id, state);
     }
-    entries.reverse();
-    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-    // mkdirSync's mode only applies on creation — re-harden an existing config dir so the
-    // conversation-content snapshot never lands in a group/world-readable directory.
-    try { chmodSync(dirname(path), 0o700); } catch { /* best-effort (e.g. Windows) */ }
-    atomicWriteFile(path, JSON.stringify({ version: 1, states: entries }));
+    db = openSnapshot(path);
+    const remove = db.query("DELETE FROM responses WHERE id = ? AND created_at = ?");
+    const put = db.query("INSERT OR REPLACE INTO responses (id, created_at, items, size_bytes) VALUES (?, ?, ?, ?)");
+    const previous = persistedPath === path ? persisted : undefined;
+    db.transaction(() => {
+      for (const [id, state] of previous ?? []) {
+        if (!entries.has(id)) remove.run(id, state.createdAt);
+      }
+      // Insert oldest first so replay order remains stable after a restart.
+      for (const [id, state] of [...entries].reverse()) {
+        if (previous?.get(id) !== state) put.run(id, state.createdAt, JSON.stringify(state.items), entrySize(id, state));
+      }
+      pruneSnapshot(db!);
+    }).immediate();
+    persisted.clear();
+    for (const [id, state] of entries) persisted.set(id, state);
+    persistedPath = path;
   } catch {
     /* best-effort: disk trouble must never affect request handling */
+  } finally {
+    try { db?.close(); } catch { /* best-effort */ }
   }
 }
 
