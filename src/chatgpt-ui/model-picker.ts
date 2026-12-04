@@ -41,12 +41,13 @@ const EXPLICIT_GPT62_ROW = /^(?:GPT[-\s]?)?6\.2(?:\s+Sol)?$/i;
 // 2026-10-08 (388fca5), localized in 6.1.13: one row controls the latest family.
 // A match here is only a UI target. The caller still verifies version/name/effort.
 const LATEST_ROW = /^(?:Latest|最新|최신)$/i;
-const GPT56_ROW = /^GPT[-\s]?5\.6\s+Sol(?:\s+Pro)?$/i;
+const GPT56_ROW = /^GPT[-\s]?5\.6(?:\s+Sol(?:\s+Pro)?)?$/i;
 
 // #1013/#1023, Nov 25–29: ChatGPT renders the model title and its localized
-// retirement notice in separate spans. Only the first span identifies the model.
+// retirement notice in separate spans. December 4: the title is also "GPT-5.6".
+// Only the first span identifies the model.
 const gpt56Title = '> [data-menu-row-content] > div:only-of-type > span:first-child:not([hidden], [aria-hidden="true"])'
-  + ':is(:text-is("GPT-5.6 Sol"), :text-is("GPT-5.6 Sol Pro"))';
+  + ':is(:text-is("GPT-5.6"), :text-is("GPT-5.6 Sol"), :text-is("GPT-5.6 Sol Pro"))';
 const gpt56Notice = gpt56Title + " + span:last-child";
 const noExplicitName = ":not([aria-label], [aria-labelledby])";
 const gpt56NoticeRow = `[role="menuitemradio"]${noExplicitName}:has(${gpt56Notice})`;
@@ -180,7 +181,7 @@ const disabledEffort = radio + '[aria-disabled="true"][data-disabled][aria-check
 const lockedPanel = '[data-active="true"][aria-hidden="false"]:not([inert]):not([inert] *)'
   + `:has(> ${enabledFamily}[aria-checked="true"][data-model-selected])`
   + `:has(> ${enabledFamily} [data-menu-row-content] > :text-is("6"))`
-  + `:has(> ${enabledFamily} [data-menu-row-content] > :text-is("GPT-5.6 Sol"), > ${enabledFamily}${noExplicitName} ${gpt56Notice})`
+  + `:has(> ${enabledFamily} [data-menu-row-content] > :is(:text-is("GPT-5.6"), :text-is("GPT-5.6 Sol")), > ${enabledFamily}${noExplicitName} ${gpt56Notice})`
   + `:has(> ${disabledEffort} ~ ${disabledEffort}):not(:has(> ${disabledEffort} ~ ${disabledEffort} ~ ${disabledEffort}))`
   + `:not(:has(> :nth-child(6 of ${radio})))`
   + ':not(:has([role="slider"]))';

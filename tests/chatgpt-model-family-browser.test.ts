@@ -273,9 +273,15 @@ test.skipIf(!process.env.CHATGPT_DOM_TEST_BROWSER)("retirement subtitles do not 
     const page = await browser.newPage();
     const worker = Object.create(ChatGptBrowserWorker.prototype);
     const caps = { localToolsEnabled: false, solAvailable: true, proAvailable: false, extraHighAvailable: false };
-    for (const subtitle of ["Leaving on December 23", "将于 12月23日 下线", "Será descontinuado em 23 de dezembro", "Ngừng cung cấp vào 23 tháng 12"]) {
+    for (const [title, subtitle] of [
+      ["GPT-5.6 Sol", "Leaving on December 23"],
+      ["GPT-5.6 Sol", "将于 12月23日 下线"],
+      ["GPT-5.6 Sol", "Será descontinuado em 23 de dezembro"],
+      ["GPT-5.6 Sol", "Ngừng cung cấp vào 23 tháng 12"],
+      ["GPT-5.6", "Será descontinuado em 23 de dezembro"],
+    ]) {
       await page.setContent(nov23Picker().replace("<span>GPT-5.6 Sol</span>",
-        `<div><span>GPT-5.6 Sol</span><span>${subtitle}</span></div>`));
+        `<div><span>${title}</span><span>${subtitle}</span></div>`));
       const selected = await worker.selectModelAndEffort(page, CHATGPT_WEB_MODEL_ID, "high", caps, undefined, false, "5.6");
       expect(selected.selection.label).toBe("5.6 High");
       await worker.assertSelectedEffort(page, selected);
@@ -284,12 +290,13 @@ test.skipIf(!process.env.CHATGPT_DOM_TEST_BROWSER)("retirement subtitles do not 
     const row = (title: string, subtitle: string, attrs = "") =>
       `<div role="menuitemradio" ${attrs}><div data-menu-row-content><div><span>${title}</span><span>${subtitle}</span></div></div></div>`;
     await page.setContent('<div role="menu">' + row("GPT-6.2 Sol", "GPT-5.6 Sol")
-      + row("GPT-5.6 Sol Preview", "Leaving") + row("GPT-5.6 Sol", "Leaving", 'aria-label="GPT-6 Sol"') + '</div>');
+      + row("GPT-5.6 Sol Preview", "Leaving") + row("GPT-5.6", "Leaving", 'aria-label="GPT-6 Sol"')
+      + row("GPT-6.2", "GPT-5.6") + '</div>');
     const menu = page.getByRole("menu");
     const option = await chatGptModelOption(menu, { version: "5.6", name: "sol" });
     expect(await option.count()).toBe(0);
     await menu.evaluate((node, rows) => node.insertAdjacentHTML("beforeend", rows),
-      row("GPT-5.6 Sol", "Leaving") + '<div role="menuitemradio">GPT-5.6 Sol</div>');
+      row("GPT-5.6", "Leaving") + '<div role="menuitemradio">GPT-5.6</div>');
     expect(await option.count()).toBe(2);
   } finally { await browser.close(); }
 }, 30_000);
