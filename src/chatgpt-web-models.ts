@@ -105,9 +105,10 @@ export const CHATGPT_WEB_GPT6_SOL_BIGGER_CONTEXT_WINDOW = 240_000;
 export const CHATGPT_WEB_GPT6_SOL_BIGGER_AUTO_COMPACT_TOKEN_LIMIT = 220_000;
 // Rechecked 2026-10-10 on Plus: Medium and High recovered all 12 distributed
 // codes at 127k estimated input tokens. At 144k both lost the entire first part.
-// Keep headroom below the passing result, with compaction before the ceiling.
-export const CHATGPT_WEB_GPT6_PLUS_BIGGER_CONTEXT_WINDOW = 120_000;
-export const CHATGPT_WEB_GPT6_PLUS_BIGGER_AUTO_COMPACT_TOKEN_LIMIT = 110_000;
+// Plus now uses the same experimental configured ceiling as Pro.
+// The earlier Plus measurements remain historical evidence, not validation of 240k retention.
+export const CHATGPT_WEB_GPT6_PLUS_BIGGER_CONTEXT_WINDOW = CHATGPT_WEB_GPT6_SOL_BIGGER_CONTEXT_WINDOW;
+export const CHATGPT_WEB_GPT6_PLUS_BIGGER_AUTO_COMPACT_TOKEN_LIMIT = CHATGPT_WEB_GPT6_SOL_BIGGER_AUTO_COMPACT_TOKEN_LIMIT;
 
 export interface ChatGptWebContextLimits {
   contextWindow: number;
@@ -209,8 +210,8 @@ export function resolveChatGptWebContextLimits(
     || !supportsChatGptWebBiggerContext(backendModel, effort, modelFamily)) return limits;
   if ((modelFamily === "6" || modelFamily === "6.2") && effort !== "max") {
     return contextLimits(
-      capabilities.proAvailable ? CHATGPT_WEB_GPT6_SOL_BIGGER_CONTEXT_WINDOW : CHATGPT_WEB_GPT6_PLUS_BIGGER_CONTEXT_WINDOW,
-      capabilities.proAvailable ? CHATGPT_WEB_GPT6_SOL_BIGGER_AUTO_COMPACT_TOKEN_LIMIT : CHATGPT_WEB_GPT6_PLUS_BIGGER_AUTO_COMPACT_TOKEN_LIMIT,
+      CHATGPT_WEB_GPT6_SOL_BIGGER_CONTEXT_WINDOW,
+      CHATGPT_WEB_GPT6_SOL_BIGGER_AUTO_COMPACT_TOKEN_LIMIT,
     );
   }
   return contextLimits(
@@ -497,7 +498,7 @@ export const CHATGPT_WEB_MODEL_ROUTES: readonly ChatGptWebAutomaticModelRoute[] 
   {
     slug: "chatgpt-web/gpt-6.2-sol",
     displayName: "GPT-6.2 Sol (Web)",
-    description: "GPT-6.2 Sol with Medium, High, or account-supported Extra High. Experimental Bigger Context is available on Plus and Pro, with a context window sized for the account.",
+    description: "GPT-6.2 Sol with Medium, High, or account-supported Extra High. Experimental Bigger Context is available on Plus and Pro, with a configured 240,000-token context window.",
     interactionMode: "automatic",
     backendModel: CHATGPT_WEB_BACKEND_MODEL,
     modelFamily: "6.2",
@@ -521,7 +522,7 @@ export const CHATGPT_WEB_MODEL_ROUTES: readonly ChatGptWebAutomaticModelRoute[] 
   {
     slug: "chatgpt-web/gpt-6-sol",
     displayName: "GPT-6 Sol (Web)",
-    description: "GPT-6 Sol with Medium, High, or account-supported Extra High. Experimental Bigger Context is available on Plus and Pro, with a context window sized for the account.",
+    description: "GPT-6 Sol with Medium, High, or account-supported Extra High. Experimental Bigger Context is available on Plus and Pro, with a configured 240,000-token context window.",
     interactionMode: "automatic",
     backendModel: CHATGPT_WEB_BACKEND_MODEL,
     modelFamily: "6",

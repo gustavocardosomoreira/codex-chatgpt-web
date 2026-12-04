@@ -74,12 +74,12 @@ test("one huge record is reconstructed losslessly across more than six recovery 
 
 test("more physical uploads still reject context above the model's aggregate ceiling", () => {
   const parsed = parseRequest({ model: "gpt-5.6-sol", reasoning: { effort: "high" },
-    input: Array.from({ length: 128 }, () => ({ type: "message", role: "user", content: "a b c ".repeat(370) })),
+    input: Array.from({ length: 256 }, () => ({ type: "message", role: "user", content: "a b c ".repeat(370) })),
   });
   parsed._chatgptModelFamily = "6";
   expect(() => compileBiggerContextPrompt(parsed, baseTurn().capabilities, undefined, {
     messageLimits: { chars: 80_399, tokens: 23_892 },
-  })).toThrow("120,000-token 24-part ceiling");
+  })).toThrow("240,000-token 24-part ceiling");
 }, 15_000);
 
 test("confirmed size rejection retries once on a fresh conversation with a smaller learned budget", async () => {

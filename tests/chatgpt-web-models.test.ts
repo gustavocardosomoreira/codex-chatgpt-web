@@ -218,13 +218,13 @@ describe("fixed ChatGPT Web model routes", () => {
     });
   });
 
-  test("GPT-6 Plus expands retained context without enlarging one message or unlocking unavailable efforts", () => {
+  test("GPT-6 Sol expands retained context to 240k without enlarging one message or unlocking unavailable efforts", () => {
     const enabled = { ...plus, experimentalBiggerContext: true };
     for (const effort of ["medium", "high"] as const) {
       expect(resolveChatGptWebContextLimits(CHATGPT_WEB_BACKEND_MODEL, effort, plus, "6"))
         .toMatchObject({ contextWindow: 90_000, autoCompactTokenLimit: 80_000 });
       expect(resolveChatGptWebContextLimits(CHATGPT_WEB_BACKEND_MODEL, effort, enabled, "6"))
-        .toMatchObject({ contextWindow: 120_000, autoCompactTokenLimit: 110_000 });
+        .toMatchObject({ contextWindow: 240_000, autoCompactTokenLimit: 220_000 });
       expect(resolveChatGptWebTransportLimits(CHATGPT_WEB_BACKEND_MODEL, effort, enabled))
         .toEqual(resolveChatGptWebTransportLimits(CHATGPT_WEB_BACKEND_MODEL, effort, plus));
     }
@@ -234,7 +234,7 @@ describe("fixed ChatGPT Web model routes", () => {
       .toThrow("unavailable effort");
     expect(resolveChatGptWebContextLimits(CHATGPT_WEB_BACKEND_MODEL, "xhigh", {
       ...enabled, extraHighAvailable: true,
-    }, "6")).toMatchObject({ contextWindow: 120_000, autoCompactTokenLimit: 110_000 });
+    }, "6")).toMatchObject({ contextWindow: 240_000, autoCompactTokenLimit: 220_000 });
   });
 
   test("publishes Luna's real model window without early native compaction", () => {

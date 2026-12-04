@@ -97,8 +97,9 @@ The launcher's **MCP** page guides the complete setup. For the exact clicks, see
 > GPT-5.6 supports up to 270,000 tokens with experimental **3× context** enabled, with native
 > Codex compaction supported throughout.
 >
-> GPT-6 Sol supports Bigger Context at Medium, High and available Extra High: **120,000 tokens
-> on Plus**, with compaction at **110,000**, and **240,000 on Pro**, with compaction at **220,000**.
+> GPT-6 and GPT-6.2 Sol support experimental Bigger Context at Medium, High and available Extra
+> High: **240,000 tokens on Plus and Pro**, with compaction at **220,000**.
+> These are configured bridge limits. Actual retained context on Plus may be smaller.
 > GPT-6 Instant uses standard context.
 > GPT-5.6 and GPT-6 Pro keep their existing Bigger Context limits.
 
