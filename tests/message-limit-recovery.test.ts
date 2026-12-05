@@ -7,9 +7,10 @@ import { runWithMessageLimitRecovery } from "../src/adapters/chatgpt-web/message
 import { ChatGptExternalTurnProgress } from "../src/adapters/chatgpt-web/turn-progress";
 import { parseRequest } from "../src/responses/parser";
 import { compileBiggerContextPrompt } from "../src/adapters/chatgpt-web/usage";
-import { CHATGPT_RECOVERY_MULTIPART_PART_COUNTS, isChatGptWebMultipartPartCount } from "../src/adapters/chatgpt-web/prompt";
+import { CHATGPT_RECOVERY_MULTIPART_PART_COUNTS, compileChatGptWebPrompt, isChatGptWebMultipartPartCount } from "../src/adapters/chatgpt-web/prompt";
 import { measureChatGptWebTransport } from "../src/adapters/chatgpt-web/input-tokens";
 import { resolveChatGptWebMultipartContextWindow } from "../src/chatgpt-web-models";
+import { SUMMARY_PREFIX } from "../src/responses/compaction";
 import type { AdapterEvent, CodexProviderConfig } from "../src/types";
 
 const rejection = (size = { chars: 174_000, tokens: 46_000 }) => new ChatGptWebAdapterError(
@@ -82,6 +83,67 @@ test("more physical uploads still reject context above the model's aggregate cei
   })).toThrow("240,000-token 24-part ceiling");
 }, 15_000);
 
+test.each([
+  { historyTokens: 217_800, recordTokens: 18_150, trimsHistory: false },
+  { historyTokens: 240_000, recordTokens: 20_000, trimsHistory: true },
+])("Sol 6.2 compaction retries within the limits with $historyTokens history tokens", ({ recordTokens, trimsHistory }) => {
+  const checkpoint = `${SUMMARY_PREFIX}\nCompleted source edits and pending validation`;
+  const parsed = parseRequest({
+    model: "gpt-5.6-sol", reasoning: { effort: "high" },
+    input: [
+      { type: "message", role: "user", content: checkpoint },
+      ...Array.from({ length: 12 }, (_, index) => ({
+        type: "message", role: "user", content: `old-${index} ${"x ".repeat(recordTokens)}`,
+      })),
+      { type: "message", role: "user", content: "Produce the cumulative checkpoint now." },
+      { type: "compaction_trigger" },
+    ],
+  });
+  parsed._chatgptModelFamily = "6.2";
+  const limits = { chars: 65_572, tokens: 26_247 };
+  const compiled = compileBiggerContextPrompt(parsed, baseTurn().capabilities, undefined, { messageLimits: limits });
+  const transport = measureChatGptWebTransport(compiled, parsed.modelId);
+  expect(compiled.multipart!.parts.length).toBeGreaterThan(6);
+  expect((compiled.trimmedCompactionMessages ?? 0) > 0).toBe(trimsHistory);
+  expect(transport.estimatedInputTokens).toBeLessThan(240_000);
+  expect(transport.maxMessageChars).toBeLessThanOrEqual(limits.chars);
+  expect(Math.max(transport.maxStageMessageTokens, transport.finalMessageTokens)).toBeLessThanOrEqual(limits.tokens);
+  const records = compiled.multipart!.parts.flatMap(part => JSON.parse(part).records);
+  const messageIndices = new Set(records.map(record => record.message_index ?? record.record_index));
+  expect(messageIndices.size).toBe(14 - (compiled.trimmedCompactionMessages ?? 0));
+  expect(records.some(record => record.message?.content === checkpoint)).toBeTrue();
+  expect(records.at(-1).message.content).toBe("Produce the cumulative checkpoint now.");
+}, 60_000);
+
+test("an ordinary Sol 6.2 turn near 170k retries six parts without dropping history", async () => {
+  const turn = { ...baseTurn(), modelFamily: "6.2" as const };
+  const parsed = parseRequest({
+    model: turn.modelId, reasoning: { effort: "high" },
+    input: Array.from({ length: 144 }, (_, index) => ({
+      type: "message", role: "user", content: `record-${index} ${"a b c ".repeat(370)}`,
+    })),
+  });
+  parsed._chatgptModelFamily = turn.modelFamily;
+  const original = compileChatGptWebPrompt(parsed, turn.capabilities, undefined, { experimentalMultipartParts: 6 });
+  const originalSize = measureChatGptWebTransport(original, parsed.modelId).estimatedInputTokens;
+  expect(originalSize).toBeGreaterThan(160_000);
+  expect(originalSize).toBeLessThan(180_000);
+  let limits: { chars: number; tokens: number } | undefined;
+  const answer = await runWithMessageLimitRecovery(turn, async candidate => {
+    if (candidate.traceId === turn.traceId) throw rejection({ chars: 100_880, tokens: 40_381 });
+    const recovered = compileBiggerContextPrompt(parsed, candidate.capabilities, undefined, { messageLimits: limits });
+    expect(recovered.multipart!.parts.length).toBeGreaterThan(6);
+    expect(recovered.trimmedCompactionMessages).toBeUndefined();
+    const records = recovered.multipart!.parts.flatMap(part => JSON.parse(part).records);
+    expect(records).toEqual(original.multipart!.parts.flatMap(part => JSON.parse(part).records));
+    const measured = measureChatGptWebTransport(recovered, parsed.modelId);
+    expect(measured.maxMessageChars).toBeLessThanOrEqual(limits!.chars);
+    expect(Math.max(measured.maxStageMessageTokens, measured.finalMessageTokens)).toBeLessThanOrEqual(limits!.tokens);
+    return "Recovered ordinary turn";
+  }, learned => { limits = learned; });
+  expect(answer).toBe("Recovered ordinary turn");
+}, 45_000);
+
 test("confirmed size rejection retries once on a fresh conversation with a smaller learned budget", async () => {
   const turn = {
     ...baseTurn(),
@@ -103,6 +165,21 @@ test("confirmed size rejection retries once on a fresh conversation with a small
   expect(result).toBe("Recovered");
   expect(attempts).toBe(2);
   expect(learned).toEqual({ chars: 113_100, tokens: 29_900 });
+});
+
+test("a fresh Launcher retry preflights its prompt before opening a tab", async () => {
+  const provider: CodexProviderConfig = {
+    adapter: "chatgpt-web",
+    baseUrl: `browser://${crypto.randomUUID()}`,
+    chatgptWeb: { browserHost: "launcher", browserHostDescriptorPath: `missing-launcher-${crypto.randomUUID()}.json` },
+  };
+  const worker = ChatGptBrowserWorker.forProvider(provider);
+  const turn = { ...baseTurn(), onPreparedSelected: async (reused: boolean, transactionId?: string) => {
+    expect(reused).toBeFalse();
+    expect(transactionId).toMatch(/^ctx_[a-f0-9]{32}$/);
+    throw new Error("Prompt preflight failed");
+  } };
+  await expect(worker["runExclusive"](turn)).rejects.toThrow("Prompt preflight failed");
 });
 
 test("repeated size rejections stop after three retries and budgets strictly decrease", async () => {

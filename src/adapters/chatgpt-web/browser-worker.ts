@@ -405,8 +405,8 @@ export class ChatGptSubmissionRejectionObserver {
   private readonly requests = new Set<Request>();
   private readonly streams = new Map<Request, Response>();
   private checks: Array<Promise<ChatGptWebAdapterError | undefined>> = [];
-  private alertBaseline?: JSHandle<{ hasNewSizeError(): boolean }>;
-  private sawOwnedRequest = false;
+  private alertBaseline?: JSHandle<{ hasNewSizeError(since: number): boolean; stop(): void }>;
+  private ownedRequestAt?: number;
   private alertFailure?: ChatGptWebAdapterError;
 
   constructor(private readonly onRejected?: (error: ChatGptWebAdapterError) => void) {}
@@ -416,7 +416,7 @@ export class ChatGptSubmissionRejectionObserver {
       || request.url() !== "https://chatgpt.com/backend-api/f/conversation"
       || request.frame() !== this.page.mainFrame()) return;
     this.requests.add(request);
-    this.sawOwnedRequest = true;
+    this.ownedRequestAt ??= Date.now();
   };
 
   private readonly onResponse = (response: Response): void => {
@@ -492,20 +492,78 @@ export class ChatGptSubmissionRejectionObserver {
     );
   }
 
-  /** Capture before Send. Product alerts can replace every turn, outside the bound response. */
+  /** Observe before Send. The service can remove a size alert before the next Playwright probe. */
   async captureAlertBaseline(): Promise<void> {
     if (!this.page) throw new Error("Cannot capture submission alerts before observing its page");
     const generation = this.generation;
     const baseline = await this.page.evaluateHandle(() => {
-      const errors = (): HTMLElement[] => [...document.querySelectorAll<HTMLElement>('[role="alert"]')]
-        .filter(element => !element.closest('.markdown, [data-turn-key], [data-turn-id-container], [data-message-author-role], [data-user-message-bubble], [contenteditable="true"]')
-          && element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
-          && /^The message you submitted was too long(?:, please edit it and resubmit)?\.$/.test(element.innerText.trim()));
-      const initial = new WeakSet(errors());
-      return { hasNewSizeError: () => errors().some(element => !initial.has(element)) };
+      const turnSelector = '[data-turn-key], [data-turn-id], [data-turn-id-container], [data-testid^="conversation-turn-"]';
+      const turnIdentity = (turn: Element) => turn.getAttribute("data-turn-key") || turn.getAttribute("data-turn-id")
+        || turn.getAttribute("data-turn-id-container") || turn.getAttribute("data-testid");
+      const turns = [...document.querySelectorAll(turnSelector)];
+      const initialTurns = new WeakSet(turns);
+      const initialTurnIds = new Set(turns.map(turnIdentity));
+      initialTurnIds.delete(null);
+      const isSizeError = (element: HTMLElement) => {
+        if (element.closest('.markdown, [data-markdown-text-style], [data-message-author-role], [data-user-message-bubble], [contenteditable="true"], [inert], [aria-hidden="true"]')) return false;
+        const turn = element.closest(turnSelector);
+        if (turn) {
+          if (initialTurns.has(turn) || initialTurnIds.has(turnIdentity(turn))) return false;
+          const bubble = turn.querySelector('[data-user-message-bubble], [data-message-author-role="user"]');
+          if (!bubble || !(bubble.compareDocumentPosition(element) & Node.DOCUMENT_POSITION_FOLLOWING)) return false;
+        }
+        const matches = (candidate: HTMLElement) => {
+          if (!candidate.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
+          const message = candidate.innerText.trim().replace(/\s+/g, " ");
+          return /^(?:The message you submitted was too long(?:, please edit it and resubmit)?\.|A mensagem enviada era longa demais\. Edite-a e reenvie\.)$/i.test(message);
+        };
+        // The inline product card can put an action alongside its error message.
+        return matches(element) || (element.querySelector('button, [role="button"]') !== null
+          && [...element.querySelectorAll<HTMLElement>("p, span, div")].some(candidate =>
+            !candidate.closest('button, [role="button"], [hidden], [aria-hidden="true"]') && matches(candidate)));
+      };
+      const alerts = () => [...document.querySelectorAll<HTMLElement>('[role="alert"]')];
+      const initial = new WeakSet(alerts().filter(isSizeError));
+      let lastSeenAt = -Infinity;
+      const scan = (candidates: Iterable<HTMLElement>) => {
+        if (Array.from(candidates).some(element => element.isConnected && !initial.has(element) && isSizeError(element))) {
+          lastSeenAt = performance.timeOrigin + performance.now();
+        }
+      };
+      const observer = new MutationObserver(mutations => {
+        const candidates = new Set<HTMLElement>();
+        const collect = (node: Node, descendants: boolean) => {
+          const element = node instanceof Element ? node : node.parentElement;
+          if (!element) return;
+          const alert = element.closest<HTMLElement>('[role="alert"]');
+          if (alert) candidates.add(alert);
+          if (descendants) {
+            element.querySelectorAll<HTMLElement>('[role="alert"]').forEach(alert => candidates.add(alert));
+          }
+        };
+        for (const mutation of mutations) {
+          collect(mutation.target, mutation.type === "attributes");
+          mutation.addedNodes.forEach(node => collect(node, true));
+        }
+        scan(candidates);
+      });
+      observer.observe(document, { subtree: true, childList: true, characterData: true, attributes: true,
+        attributeFilter: ["role", "hidden", "inert", "aria-hidden", "class", "style"] });
+      return {
+        hasNewSizeError(since: number) {
+          if (lastSeenAt < since) scan(alerts());
+          return lastSeenAt >= since;
+        },
+        stop() { observer.disconnect(); },
+      };
     });
-    if (generation !== this.generation) { await baseline.dispose(); return; }
+    if (generation !== this.generation) { await this.stopAlertObserver(baseline); return; }
     this.alertBaseline = baseline;
+  }
+
+  private async stopAlertObserver(baseline: NonNullable<ChatGptSubmissionRejectionObserver["alertBaseline"]>): Promise<void> {
+    await baseline.evaluate(observer => observer.stop()).catch(() => {});
+    await baseline.dispose().catch(() => {});
   }
 
   begin(page: Page): void {
@@ -521,13 +579,13 @@ export class ChatGptSubmissionRejectionObserver {
   async failure(): Promise<ChatGptWebAdapterError | undefined> {
     const networkFailure = (await Promise.all(this.checks)).find(error => error !== undefined);
     if (networkFailure) return networkFailure;
-    if (!this.alertFailure && this.alertBaseline && this.sawOwnedRequest) {
+    if (!this.alertFailure && this.alertBaseline && this.ownedRequestAt !== undefined) {
       const generation = this.generation;
       const rejected = await withChatGptBrowserObservationTimeout(
-        this.alertBaseline.evaluate(baseline => baseline.hasNewSizeError()),
+        this.alertBaseline.evaluate((baseline, since) => baseline.hasNewSizeError(since), this.ownedRequestAt),
       ).catch(() => false);
       // A closed/replaced document or an old stage never establishes a current size rejection.
-      if (generation === this.generation && rejected) {
+      if (generation === this.generation && rejected && !this.alertFailure) {
         this.alertFailure = this.sizeError();
         this.onRejected?.(this.alertFailure);
       }
@@ -549,9 +607,9 @@ export class ChatGptSubmissionRejectionObserver {
     this.page = undefined;
     this.requests.clear();
     this.streams.clear();
-    void this.alertBaseline?.dispose().catch(() => {});
+    if (this.alertBaseline) void this.stopAlertObserver(this.alertBaseline);
     this.alertBaseline = undefined;
-    this.sawOwnedRequest = false;
+    this.ownedRequestAt = undefined;
     this.alertFailure = undefined;
   }
 }
@@ -2487,6 +2545,7 @@ export class ChatGptBrowserWorker {
     externalProgress?: ChatGptTurnProgressReader,
     initialToolBatchRevision = externalProgress?.snapshot().lastToolBatchRevision ?? 0,
     completionTracker?: ChatGptCompletionTracker,
+    checkFailure?: () => Promise<void>,
   ): Promise<ChatGptSubmissionEvidence> {
     if (signal?.aborted) throw new DOMException("ChatGPT web turn aborted", "AbortError");
     for (;;) {
@@ -2499,6 +2558,7 @@ export class ChatGptBrowserWorker {
       // Until the new response is bound, last() can still be a historical failed answer.
       // Response errors are checked against the bound current turn in the observation loops.
       const observeDom = async (): Promise<ChatGptSubmissionEvidence | undefined> => {
+        await checkFailure?.();
         await throwIfChatGptSessionFailureAlert(page);
         await throwIfChatGptRateLimitDialog(page);
         return this.currentSubmissionEvidence(page, baseline, signal);
@@ -3438,6 +3498,7 @@ export class ChatGptBrowserWorker {
     initialToolBatchRevision = externalProgress?.snapshot().lastToolBatchRevision ?? 0,
     completionTracker?: ChatGptCompletionTracker,
     recoverObservation?: ChatGptObservationRecovery,
+    checkFailure?: () => Promise<void>,
   ): Promise<ChatGptSubmissionEvidence> {
     let observationPage = page;
     let observationBaseline = baseline;
@@ -3451,6 +3512,7 @@ export class ChatGptBrowserWorker {
           externalProgress,
           initialToolBatchRevision,
           completionTracker,
+          checkFailure,
         );
         return evidence;
       } catch (error) {
@@ -3480,7 +3542,7 @@ export class ChatGptBrowserWorker {
     captureDiagnostic?: (checkpoint: string) => Promise<void>,
     abortSignal?: AbortSignal,
     externalProgress?: ChatGptTurnProgressReader,
-    submissionLifecycle?: Pick<BrowserTurn, "onSendActivated" | "onSubmitted">,
+    submissionLifecycle?: Pick<BrowserTurn, "onSendActivated" | "onSubmitted"> & { checkFailure?: () => Promise<void> },
     completionTracker?: ChatGptCompletionTracker,
     recoverObservation?: ChatGptObservationRecovery,
   ): Promise<ChatGptSubmissionEvidence> {
@@ -3533,6 +3595,7 @@ export class ChatGptBrowserWorker {
         await activation;
         return recoverObservation(...args);
       } : undefined,
+      submissionLifecycle?.checkFailure,
     );
     try {
       const evidence = await withBrowserTurnAbort(Promise.race([
@@ -4663,6 +4726,13 @@ export class ChatGptBrowserWorker {
     if (turn.abortSignal?.aborted) throw new DOMException("ChatGPT web turn aborted", "AbortError");
     if (this.config.browserHost !== "launcher") return this.runBrowserTurn(turn);
 
+    const transactionId = `ctx_${randomUUID().replaceAll("-", "")}`;
+    const alwaysFresh = !turn.conversationKey && !turn.requireRetainedConversation;
+    // A fresh helper prompt can be compiled before the launcher allocates an about:blank tab.
+    if (alwaysFresh) {
+      await turn.onPreparedSelected?.(false, transactionId);
+      if (turn.abortSignal?.aborted) throw new DOMException("ChatGPT web turn aborted", "AbortError");
+    }
     const lease = await notifyLauncherTurn(this.config.browserHostDescriptorPath!, {
       phase: "start",
       traceId: turn.traceId,
@@ -4726,8 +4796,7 @@ export class ChatGptBrowserWorker {
       if (reused && !turn.prepareResume) {
         throw new Error("Launcher reused a ChatGPT conversation without a continuation prompt");
       }
-      const transactionId = `ctx_${randomUUID().replaceAll("-", "")}`;
-      await turn.onPreparedSelected?.(reused, transactionId);
+      if (!alwaysFresh) await turn.onPreparedSelected?.(reused, transactionId);
       heartbeatTimer = setInterval(sendHeartbeat, LAUNCHER_TURN_HEARTBEAT_INTERVAL_MS);
       heartbeatTimer.unref?.();
       sendHeartbeat();
@@ -5121,7 +5190,7 @@ export class ChatGptBrowserWorker {
               checkpoint => diagnostics.capture(page, `multipart-${index + 1}-${checkpoint}`),
               turn.abortSignal ? AbortSignal.any([stageSignal, turn.abortSignal]) : stageSignal,
               undefined,
-              { onSubmitted: recordStageUsage, onSendActivated: async () => {
+              { onSubmitted: recordStageUsage, checkFailure: generation.checkFailure, onSendActivated: async () => {
                 await this.assertSelectedEffort(page, mode);
                 submittedMessageSize = { chars: stage.text.length, tokens: stageMessageTokens[index]! };
                 submissionRejection.begin(page);
@@ -5292,7 +5361,7 @@ export class ChatGptBrowserWorker {
           checkpoint => diagnostics.capture(page, checkpoint),
           turn.abortSignal ? AbortSignal.any([stageSignal, turn.abortSignal]) : stageSignal,
           turn.externalProgress,
-          { ...turn, onSubmitted: () => {
+          { ...turn, checkFailure: generation.checkFailure, onSubmitted: () => {
             recordFinalUsage?.();
             return turn.onSubmitted?.();
           }, onSendActivated: async () => {

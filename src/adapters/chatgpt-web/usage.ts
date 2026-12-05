@@ -76,7 +76,9 @@ export function compileBiggerContextPrompt(
     try {
       const compiled = compileChatGptWebPrompt(parsed, capabilities, turnToken, {
         ...options, experimentalMultipartParts: parts,
-        requireCompleteHistory: Boolean(options.messageLimits) || !largest || !!twoPartProUpload,
+        // Try every smaller transport with the full history. At the largest size,
+        // compaction can use its checkpoint-preserving fallback if history still does not fit.
+        requireCompleteHistory: !largest || !!twoPartProUpload,
       });
       // Usage describes canonical history even when the retained chat only sends its latest tool
       // results. A submission must pass preflight for every size, including the largest.

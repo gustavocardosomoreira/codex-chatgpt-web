@@ -15,7 +15,7 @@ import { ChatGptWebAdapterError } from "./adapter-error";
 import type { ChatGptMessageLimits } from "./message-limit-recovery";
 import { restoreCompactionTaskMessages } from "./compaction-continuation";
 import { chatGptTurnUserRevisionHistory, extractChatGptTurnIdentity } from "./environment";
-import { estimateCompiledChatGptWebInputTokens } from "./input-tokens";
+import { estimateCompiledChatGptWebInputTokens, measureChatGptWebTransport } from "./input-tokens";
 import { estimateTokens } from "../../lib/token-estimate";
 import type { CodexAssistantContentPart, CodexContentPart, CodexMessage, CodexParsedRequest } from "../../types";
 import { isOnePixelPngDataUrl, isReadableCompactionSummaryText } from "../../responses/compaction";
@@ -394,7 +394,7 @@ function fragmentOversizedRecords(
     let offset = 0;
     while (offset < json.length) {
       let low = 0;
-      let high = json.length - offset;
+      let high = Math.min(json.length - offset, budget.chars);
       while (low < high) {
         const length = Math.ceil((low + high) / 2);
         const candidate: MultipartContextRecord = {
@@ -868,9 +868,14 @@ export function compileChatGptWebPrompt(
   const multipartTokenBudget = compiled.multipart ? resolveChatGptWebMultipartContextWindow(
     backendModel, mode.effort, capabilities, compiled.multipart.parts.length, parsed._chatgptModelFamily,
   ) : undefined;
-  const exceedsCompactionBudget = (): boolean => compiled.multipart
-    ? estimateCompiledChatGptWebInputTokens(compiled, parsed.modelId, options?.multipartTransactionId) >= multipartTokenBudget!
-    : chatGptPromptJsonBytes(compiled.text) > CHATGPT_COMPACTION_PROMPT_JSON_BYTE_BUDGET;
+  const exceedsCompactionBudget = (): boolean => {
+    if (!compiled.multipart) return chatGptPromptJsonBytes(compiled.text) > CHATGPT_COMPACTION_PROMPT_JSON_BYTE_BUDGET;
+    const transport = measureChatGptWebTransport(compiled, parsed.modelId, options?.multipartTransactionId);
+    const learned = options?.messageLimits;
+    return transport.estimatedInputTokens >= multipartTokenBudget!
+      || (learned !== undefined && (transport.maxMessageChars > learned.chars
+        || Math.max(transport.maxStageMessageTokens, transport.finalMessageTokens) > learned.tokens));
+  };
 
   if (options?.requireCompleteHistory) {
     if (exceedsCompactionBudget()) throw new ChatGptWebAdapterError(
@@ -896,6 +901,12 @@ export function compileChatGptWebPrompt(
   if (exceedsCompactionBudget()) {
     if (compiled.multipart) {
       const inputTokens = estimateCompiledChatGptWebInputTokens(compiled, parsed.modelId, options?.multipartTransactionId);
+      if (options?.messageLimits && inputTokens < multipartTokenBudget!) {
+        throw new ChatGptWebAdapterError(
+          "The required compaction context exceeds the reduced per-message budget. Reduce the required context before retrying.",
+          { status: 400, errorType: "invalid_request_error", code: "context_length_exceeded", retryable: false },
+        );
+      }
       throw new ChatGptWebAdapterError(
         `ChatGPT Web compaction still requires ${inputTokens.toLocaleString("en-US")} input tokens after other history was trimmed; the required system context, ${checkpointIndex >= 0 ? "cumulative checkpoint, and " : ""}final compaction instruction cannot fit below the ${multipartTokenBudget!.toLocaleString("en-US")}-token ${compiled.multipart.parts.length === 2 ? "two-part" : compiled.multipart.parts.length === 6 ? "six-part" : `${compiled.multipart.parts.length}-part`} ceiling. Reduce the required context before retrying.`,
         { status: 400, errorType: "invalid_request_error", code: "context_length_exceeded", retryable: false },

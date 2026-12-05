@@ -4,6 +4,49 @@ import { ChatGptSubmissionRejectionObserver } from "../src/adapters/chatgpt-web/
 
 const tooLong = "The message you submitted was too long, please edit it and resubmit.";
 
+test.skipIf(!process.env.CHATGPT_DOM_TEST_BROWSER).each([
+  { label: "global", message: tooLong, inline: false },
+  { label: "inline and localized", message: "A mensagem enviada era longa demais. Edite-a e reenvie.", inline: true },
+])("a transient $label size alert survives until the next submission check", async ({ message, inline }) => {
+  const browser = await chromium.launch({ executablePath: process.env.CHATGPT_DOM_TEST_BROWSER, headless: true });
+  const rejected = new AbortController();
+  const observer = new ChatGptSubmissionRejectionObserver(error => rejected.abort(error));
+  try {
+    const page = await browser.newPage();
+    await page.route("**/*", route => route.fulfill({
+      contentType: "text/html",
+      body: '<main><article data-turn-key="existing"><div data-user-message-bubble>Older prompt</div></article></main>',
+    }));
+    await page.goto("https://chatgpt.com/c/fixture");
+    observer.begin(page);
+    await observer.captureAlertBaseline();
+    await page.evaluate(async () => { await fetch("/backend-api/f/conversation", { method: "POST" }); });
+    await page.evaluate(async ({ message, inline }) => {
+      const root = document.querySelector("main")!;
+      const turn = document.createElement("article");
+      turn.dataset.turnKey = "submitted";
+      turn.innerHTML = "<div data-user-message-bubble>New prompt</div>";
+      root.append(turn);
+      const alert = document.createElement("aside");
+      alert.setAttribute("role", "alert");
+      const paragraph = document.createElement("p");
+      paragraph.textContent = message;
+      alert.append(paragraph);
+      if (inline) {
+        const button = document.createElement("button");
+        button.textContent = "Editar";
+        alert.append(button);
+      }
+      (inline ? turn : root).append(alert);
+      await new Promise<void>(resolve => setTimeout(resolve, 0));
+      alert.remove();
+    }, { message, inline });
+    expect(await page.getByRole("alert").count()).toBe(0);
+    expect(await observer.failure()).toMatchObject({ code: "context_length_exceeded", inputRejected: true });
+    expect(rejected.signal.aborted).toBeTrue();
+  } finally { observer.dispose(); await browser.close(); }
+}, 20_000);
+
 test.skipIf(!process.env.CHATGPT_DOM_TEST_BROWSER)("a new service size alert survives removal of the current conversation DOM (#874)", async () => {
   const browser = await chromium.launch({ executablePath: process.env.CHATGPT_DOM_TEST_BROWSER, headless: true });
   const observer = new ChatGptSubmissionRejectionObserver();
