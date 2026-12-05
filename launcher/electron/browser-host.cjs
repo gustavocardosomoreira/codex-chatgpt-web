@@ -2585,6 +2585,7 @@ class BrowserHost {
       existing.helperPid = helperPid;
       existing.traceId = traceId;
       existing.status = "running";
+      existing.retainedCompactionLease = reused && requireRetainedConversation;
       existing.approvalPending = false;
       existing.turnProgress = undefined;
       existing.activity = undefined;
@@ -2659,7 +2660,14 @@ class BrowserHost {
     }
     const authenticationRequired = tab.authenticationRequired === true;
     if (authenticationRequired && status === "completed") status = "failed";
-    tab.status = status === "completed" ? "ready" : status === "aborted" ? "aborted" : "error";
+    const restoreCompactionLease = status === "compaction_not_sent"
+      && tab.retainedCompactionLease === true && tab.status === "running"
+      && tab.interactionMode === "automatic" && tab.bootstrapReady === true
+      && tab.conversationKey && tab.connectorBound === true && !authenticationRequired
+      && !cancelledByUser && !tab.view.webContents.isDestroyed();
+    tab.retainedCompactionLease = false;
+    if (status === "compaction_not_sent" && !restoreCompactionLease) status = "failed";
+    tab.status = status === "completed" || restoreCompactionLease ? "ready" : status === "aborted" ? "aborted" : "error";
     tab.approvalPending = false;
     tab.turnProgress = undefined;
     tab.activity = undefined;
@@ -2669,6 +2677,13 @@ class BrowserHost {
     if (!tab.view.webContents.isDestroyed()) tab.view.webContents.setBackgroundThrottling(true);
     if (status === "completed") {
       this.logger.info("browser.tab_completed", { tabId: tab.id, traceId });
+    }
+    if (restoreCompactionLease) {
+      tab.lastHeartbeatAt = Date.now();
+      this.logger.info("browser.compaction_tab_restored", { tabId: tab.id, traceId });
+      this.publishState?.(this.snapshot());
+      this.writeDescriptor();
+      return { cancelledByUser, retainedConversationPreserved: true };
     }
     if (status === "completed"
       && retain

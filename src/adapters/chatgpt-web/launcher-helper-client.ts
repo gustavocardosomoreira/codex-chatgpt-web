@@ -43,6 +43,7 @@ type HelperMessage =
       code?: string;
       retryable?: boolean;
       inputRejected?: boolean;
+      retainedConversationPreserved?: boolean;
       rejectedMessageSize?: { chars: number; tokens: number };
     };
 
@@ -150,6 +151,7 @@ function parseHelperMessage(line: string): HelperMessage {
     const code = message.code;
     const retryable = message.retryable;
     const inputRejected = message.inputRejected;
+    const retainedConversationPreserved = message.retainedConversationPreserved;
     const size = message.rejectedMessageSize;
     const rejectedMessageSize = size && typeof size === "object" && !Array.isArray(size)
       ? size as Record<string, unknown> : undefined;
@@ -158,6 +160,7 @@ function parseHelperMessage(line: string): HelperMessage {
       || code !== undefined
       || retryable !== undefined
       || inputRejected !== undefined
+      || retainedConversationPreserved !== undefined
       || size !== undefined;
     if (typeof errorMessage !== "string"
       || (errorName !== undefined && typeof errorName !== "string")
@@ -171,6 +174,9 @@ function parseHelperMessage(line: string): HelperMessage {
         || !code
         || typeof retryable !== "boolean"
         || (inputRejected !== undefined && typeof inputRejected !== "boolean")
+        || (retainedConversationPreserved !== undefined && (
+          retainedConversationPreserved !== true || code !== "model_version_unavailable" || inputRejected === true
+        ))
         || (size !== undefined && (
           inputRejected !== true || !rejectedMessageSize
           || !Number.isSafeInteger(rejectedMessageSize.chars) || (rejectedMessageSize.chars as number) <= 0
@@ -190,6 +196,7 @@ function parseHelperMessage(line: string): HelperMessage {
         code: code as string,
         retryable: retryable as boolean,
         ...(inputRejected !== undefined ? { inputRejected: inputRejected as boolean } : {}),
+        ...(retainedConversationPreserved === true ? { retainedConversationPreserved: true } : {}),
         ...(rejectedMessageSize ? { rejectedMessageSize: {
           chars: rejectedMessageSize.chars as number,
           tokens: rejectedMessageSize.tokens as number,
@@ -596,6 +603,7 @@ export class LauncherBrowserHelperClient {
           code: message.code!,
           retryable: message.retryable!,
           inputRejected: message.inputRejected,
+          retainedConversationPreserved: message.retainedConversationPreserved,
           rejectedMessageSize: message.rejectedMessageSize,
         })
         : message.name === "AbortError"

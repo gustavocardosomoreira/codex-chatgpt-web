@@ -1179,6 +1179,12 @@ export function createChatGptWebAdapter(
                   } catch (error) {
                     const retainedKey = source?.conversationKey();
                     if (!retainedKey) throw error;
+                    if (handoffPhase === "retained_checkpoint" && !operationSignal.aborted
+                      && error instanceof ChatGptWebAdapterError && error.retainedConversationPreserved) {
+                      // Keep the canonical source available for the next compact request. The
+                      // browser has already released its lease without sending the instruction.
+                      throw error;
+                    }
                     let handoffError = error instanceof Error ? error : new Error(String(error));
                     try {
                       // Operator cancellation ends the logical compaction, but cancel-all must not

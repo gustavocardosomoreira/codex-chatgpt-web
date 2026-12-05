@@ -1402,6 +1402,79 @@ test("a compact HTTP observer can reconnect without sending a second retained-ch
   }
 });
 
+test.each([true, false])("compact retries the same history after a model check with retained tab confirmed=%s", async preserved => {
+  const root = mkdtempSync(join(shortSocketTempRoot(), "cgw-compact-model-check-"));
+  const provider: CodexProviderConfig = {
+    adapter: "chatgpt-web", baseUrl: `browser://compact-model-check-${root}`,
+    chatgptWeb: {
+      browserHost: "launcher", browserHostDescriptorPath: join(root, "launcher.json"),
+      brokerSocketPath: defaultBrokerEndpoint(root), localToolsEnabled: true,
+      solAvailable: true, experimentalBiggerContext: true,
+    },
+  };
+  const socket = provider.chatgptWeb!.brokerSocketPath!;
+  const worker = ChatGptBrowserWorker.forProvider(provider);
+  const originalRun = worker.run;
+  const normal = request();
+  const compact = request(true);
+  normal._chatgptModelFamily = compact._chatgptModelFamily = "6.2";
+  compact.context.messages.splice(1, 0, ...Array.from({ length: 12 }, (_, index) => ({
+    role: "user" as const, content: `History record ${index} ${"x ".repeat(18_150)}`, timestamp: 1,
+  })));
+  const namespace = chatGptWebExecutionNamespace(provider);
+  const conversationKey = chatGptConversationKey(normal, namespace)!;
+  const sourceKey = `${namespace}:${chatGptTurnExecutionKey(normal)}`;
+  const source = chatGptTurnSessions.getOrCreate(sourceKey, () => ({
+    mode: "read-only", browser: Promise.resolve("source complete"), physicalSettlement: Promise.resolve(),
+    trace: new ChatGptTraceFeed(), text: new ChatGptTextFeed(), usageInput: normal, conversationKey, cancel() {},
+  }));
+  await source.browserOutcome;
+  const submissions: string[] = [];
+  worker.run = async turn => {
+    submissions.push(turn.requireRetainedConversation ? "retained" : "fresh");
+    if (submissions.length === 1) {
+      throw new ChatGptWebAdapterError("Model verification failed before Send", {
+        status: 400, errorType: "invalid_request_error", code: "model_version_unavailable", retryable: false,
+        retainedConversationPreserved: preserved,
+      });
+    }
+    if (!turn.requireRetainedConversation) {
+      const prepared = await turn.prepare();
+      try {
+        if (prepared.multipart) submissions.push(`multipart-${prepared.multipart.parts.length}`);
+      } finally {
+        prepared.release();
+      }
+      return "Fallback summary";
+    }
+    expect(turn.conversationKey).toBe(conversationKey);
+    const prepared = await turn.prepareResume!();
+    const { token, handoffId } = controlBinding(prepared.text);
+    prepared.release();
+    await callTurnBroker(socket, {
+      method: "submit_compaction_handoff", token, handoffId, summary: "Summary from the original tab",
+    });
+    return "Checkpoint accepted";
+  };
+  const adapter = createChatGptWebAdapter(provider);
+  const observe = async () => {
+    const events: AdapterEvent[] = [];
+    await adapter.runTurn!(compact, { headers: new Headers() }, event => events.push(event));
+    return events;
+  };
+  try {
+    expect((await observe()).at(-1)).toMatchObject({ type: "error", code: "model_version_unavailable" });
+    const events = await observe();
+    expect(submissions).toEqual(preserved ? ["retained", "retained"] : ["retained", "fresh", "multipart-6"]);
+    expect(events.at(-1)).toMatchObject({ type: "done", endTurn: true });
+  } finally {
+    worker.run = originalRun;
+    chatGptTurnSessions.clear();
+    await TurnBroker.forSocket(socket).close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test.each([false, true])("structured compact rebuilds canonical context when its retained source is absent (Bigger Context=%s)", async experimentalBiggerContext => {
   const root = mkdtempSync(join(shortSocketTempRoot(), "cgw-missing-retained-compact-"));
   const provider: CodexProviderConfig = {

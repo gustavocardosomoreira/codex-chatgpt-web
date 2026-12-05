@@ -4,20 +4,22 @@ import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ChatGptBrowserWorker } from "../src/adapters/chatgpt-web/browser-worker";
-import { chatGptBrowserTabClosedError } from "../src/adapters/chatgpt-web/adapter-error";
+import { ChatGptWebAdapterError, chatGptBrowserTabClosedError } from "../src/adapters/chatgpt-web/adapter-error";
 import { resolveChatGptWebModelMode } from "../src/adapters/chatgpt-web/model";
 import { ChatGptExternalTurnProgress } from "../src/adapters/chatgpt-web/turn-progress";
 
 test.each([
-  [true, false, true, false, false, false, false],
-  [false, false, true, false, false, false, false],
-  [true, true, true, false, false, false, false],
-  [true, false, false, false, false, false, false],
-  [true, false, true, true, false, false, false],
-  [true, true, false, false, true, false, false],
-  [true, false, true, true, false, true, false],
-  [true, false, true, false, false, false, true],
-])("browser turns preserve recovery, ordering and final-only tools (owned=%s, tools=%s, multipart=%s, size rejected=%s, retained=%s, SSE=%s, GPT-6 Pro=%s)", async (owned, tools, multipart, sizeRejected, retained, sseRejection, gpt6Pro) => {
+  [true, false, true, false, false, false, false, undefined],
+  [false, false, true, false, false, false, false, undefined],
+  [true, true, true, false, false, false, false, undefined],
+  [true, false, false, false, false, false, false, undefined],
+  [true, false, true, true, false, false, false, undefined],
+  [true, true, false, false, true, false, false, undefined],
+  [true, false, true, true, false, true, false, undefined],
+  [true, false, true, false, false, false, true, undefined],
+  [true, false, false, false, true, false, false, "same-page"],
+  [true, false, false, false, true, false, false, "navigated"],
+])("browser turn ordering (owned=%s, tools=%s, multipart=%s, size rejected=%s, retained=%s, SSE=%s, GPT-6 Pro=%s, model check failure=%s)", async (owned, tools, multipart, sizeRejected, retained, sseRejection, gpt6Pro, modelCheckFailure) => {
   const diagnostics = mkdtempSync(join(tmpdir(), "compaction-observation-"));
   const cancellationCase = owned && !tools && !multipart;
   const effort = gpt6Pro ? "max" : tools ? "xhigh" : "high";
@@ -32,12 +34,15 @@ test.each([
   let activated = 0;
   let freshChatPreparations = 0;
   let rejectionAbortedWait = false;
+  let retainedModelCheckFailures = 0;
+  let url = "https://chatgpt.com/c/fixture";
   const frame = {};
   const page = Object.assign(new EventEmitter(), {
     evaluate: async () => ({}),
     evaluateHandle: async () => ({ evaluate: async () => false, dispose: async () => {} }),
     isClosed: () => false,
     mainFrame: () => frame,
+    url: () => url,
   });
   const worker = Object.assign(Object.create(ChatGptBrowserWorker.prototype), {
     config: { appName: "Codex Native2", browserDiagnosticsPath: diagnostics, ...(owned ? { browserHostDescriptorPath: "owned-descriptor" } : {}) },
@@ -52,6 +57,12 @@ test.each([
       expect(trackUsage).toBe(false);
       expect(family).toBe(gpt6Pro && effort === "max" ? "6" : "5.6");
       actions.push(`effort:${effort}`);
+      if (modelCheckFailure) {
+        if (modelCheckFailure === "navigated") url = "https://chatgpt.com/";
+        throw new ChatGptWebAdapterError("Model verification failed before Send", {
+          status: 400, errorType: "invalid_request_error", code: "model_version_unavailable", retryable: false,
+        });
+      }
       return resolveChatGptWebModelMode(model, effort, capabilities);
     },
     captureSubmissionBaseline: async (_page: unknown, _text: string, acknowledged: unknown[] = []) => {
@@ -137,6 +148,7 @@ test.each([
       onSendActivated: () => { activated += 1; },
       capabilities,
       compaction: !tools,
+      ...(modelCheckFailure ? { requireRetainedConversation: true } : {}),
       externalProgress: progress,
       completionFence: tools ? {
         begin: async () => { throw new Error("fixture must stop before completion"); },
@@ -144,7 +156,15 @@ test.each([
       } : undefined,
       prepare,
       prepareResume: prepare,
-    }, owned ? "owned-surface" : undefined, page, retained);
+    }, owned ? "owned-surface" : undefined, page, retained, false, undefined, () => { retainedModelCheckFailures++; });
+    if (modelCheckFailure) {
+      await expect(run).rejects.toMatchObject({ code: "model_version_unavailable" });
+      expect(retainedModelCheckFailures).toBe(modelCheckFailure === "same-page" ? 1 : 0);
+      expect(actions).toEqual([`effort:${effort}`]);
+      expect(activated).toBe(0);
+      expect(released).toBeTrue();
+      return;
+    }
     if (sizeRejected) {
       await expect(run).rejects.toMatchObject({ code: "context_length_exceeded", retryable: false });
       expect(rejectionAbortedWait).toBeTrue();

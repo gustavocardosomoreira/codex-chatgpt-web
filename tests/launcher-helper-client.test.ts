@@ -288,12 +288,21 @@ test("daemon streams browser lifecycle through the real helper process", async (
   }
 });
 
-test("accepted compaction retires through the helper as completed without hiding cancellations or errors", async () => {
+test("compaction completion, cancellation and pre-Send preservation cross real helper IPC", async () => {
   const root = mkdtempSync(join(tmpdir(), "codex-helper-compaction-end-"));
   roots.push(root);
   const helper = join(root, "helper.ts");
   writeFileSync(helper, `
     import { ChatGptBrowserWorker } from ${JSON.stringify(new URL("../src/adapters/chatgpt-web/browser-worker.ts", import.meta.url).href)};
+    import { ChatGptWebAdapterError } from ${JSON.stringify(new URL("../src/adapters/chatgpt-web/adapter-error.ts", import.meta.url).href)};
+    const runBrowserTurn = ChatGptBrowserWorker.prototype.runBrowserTurn;
+    ChatGptBrowserWorker.prototype.runBrowserTurn = async function(...args) {
+      if (args[0].traceId !== "compaction_model_check") return runBrowserTurn.apply(this, args);
+      args[6]();
+      throw new ChatGptWebAdapterError("Model check failed", {
+        status: 400, errorType: "invalid_request_error", code: "model_version_unavailable", retryable: false,
+      });
+    };
     const run = ChatGptBrowserWorker.prototype.run;
     ChatGptBrowserWorker.prototype.run = function(turn) {
       // Substitute the browser wait only. Actual worker catch/finally, IPC and launcher end run.
@@ -321,7 +330,10 @@ test("accepted compaction retires through the helper as completed without hiding
         ok: true, surfaceId: "launcher_surface_id_0123456789AB", reused: true, connectorBound: true,
       });
       if (body.phase === "end") ended.set(body.traceId as string, body);
-      return Response.json({ ok: true, cancelledByUser: false });
+      return Response.json({
+        ok: true, cancelledByUser: false,
+        ...(body.status === "compaction_not_sent" ? { retainedConversationPreserved: true } : {}),
+      });
     },
   });
   const descriptorPath = join(root, "launcher.json");
@@ -367,6 +379,14 @@ test("accepted compaction retires through the helper as completed without hiding
       expect(ended.get(traceId)?.retain).toBeUndefined();
       expect(released).toBeTrue();
     }
+    const prepare = async () => ({ text: "checkpoint instruction", images: [], release() {} });
+    await expect(client.run({
+      traceId: "compaction_model_check", modelId: "gpt-5.6-sol", reasoning: "high",
+      capabilities: { localToolsEnabled: false, solAvailable: true, extraHighAvailable: false, proAvailable: false },
+      nativeConnector: true, conversationKey: "a".repeat(64), requireRetainedConversation: true, compaction: true,
+      prepare, prepareResume: prepare, onTextDelta() {},
+    })).rejects.toMatchObject({ code: "model_version_unavailable", retainedConversationPreserved: true });
+    expect(ended.get("compaction_model_check")?.status).toBe("compaction_not_sent");
     await client.close();
     expect(logs.some(line => line.includes("compaction_accepted ended after accepted structured compaction handoff"))).toBeTrue();
     expect(logs.some(line => line.includes("compaction_accepted failed:"))).toBeFalse();

@@ -410,7 +410,7 @@ export type LauncherTurnActivity =
       phase: "end";
       traceId: string;
       helperPid: number;
-      status: "completed" | "failed" | "aborted";
+      status: "completed" | "failed" | "aborted" | "compaction_not_sent";
       message?: string;
       retain?: boolean;
       connectorBound?: boolean;
@@ -659,6 +659,7 @@ export async function notifyLauncherTurn(
   connectorBound?: boolean;
   cancelledByUser?: boolean;
   authenticationRequired?: boolean;
+  retainedConversationPreserved?: boolean;
   trackUsage?: boolean;
 }> {
   const descriptor = readLauncherBrowserHostDescriptor(descriptorPath);
@@ -719,9 +720,14 @@ export async function notifyLauncherTurn(
       if (body.authenticationRequired !== undefined && typeof body.authenticationRequired !== "boolean") {
         throw new Error("Launcher browser control channel returned an invalid authentication state");
       }
+      if (body.retainedConversationPreserved !== undefined
+        && (body.retainedConversationPreserved !== true || activity.status !== "compaction_not_sent")) {
+        throw new Error("Launcher browser control channel returned an invalid compaction release result");
+      }
       return {
         cancelledByUser: body.cancelledByUser,
         ...(body.authenticationRequired === true ? { authenticationRequired: true } : {}),
+        ...(body.retainedConversationPreserved === true ? { retainedConversationPreserved: true } : {}),
       };
     }
     return {};

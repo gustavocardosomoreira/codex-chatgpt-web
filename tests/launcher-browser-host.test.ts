@@ -24,6 +24,7 @@ import {
 } from "../src/launcher-browser-host";
 import type { Browser, BrowserContext, Page } from "playwright-core";
 import { ChatGptBrowserWorker } from "../src/adapters/chatgpt-web/browser-worker";
+import { ChatGptWebAdapterError } from "../src/adapters/chatgpt-web/adapter-error";
 
 const roots: string[] = [];
 
@@ -68,6 +69,51 @@ test("launcher activity follows actual send callbacks and current-turn tool coun
     ]);
     expect(messages.at(-1)?.phase).toBe("end");
     expect([activated, submitted]).toEqual([1, 1]);
+  } finally { server.stop(true); }
+});
+
+test.each([
+  { sendActivated: false, launcherAcknowledged: true, expectedStatus: "compaction_not_sent" },
+  { sendActivated: false, launcherAcknowledged: false, expectedStatus: "compaction_not_sent" },
+  { sendActivated: true, launcherAcknowledged: false, expectedStatus: "failed" },
+])("a compact model check only preserves the tab with proof of no Send and launcher acknowledgement (%j)", async ({
+  sendActivated, launcherAcknowledged, expectedStatus,
+}) => {
+  const endStatuses: string[] = [];
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+    const activity = await req.json() as { phase: string; status: string };
+    if (activity.phase === "start") {
+      return Response.json({ surfaceId: "a".repeat(32), reused: true, connectorBound: true });
+    }
+    if (activity.phase === "end") endStatuses.push(activity.status);
+    return Response.json({
+      cancelledByUser: false,
+      ...(launcherAcknowledged && activity.phase === "end" ? { retainedConversationPreserved: true } : {}),
+    });
+  } });
+  try {
+    const worker = Object.assign(Object.create(ChatGptBrowserWorker.prototype), {
+      config: { browserHost: "launcher", browserHostDescriptorPath: descriptorFile(`http://127.0.0.1:${server.port}`) },
+      runBrowserTurn: async (
+        turn: { onSendActivated(): Promise<void> },
+        _surface: string, _page: unknown, _reused: boolean, _trackUsage: boolean, _transaction: string,
+        markModelCheckFailed: () => void,
+      ) => {
+        markModelCheckFailed();
+        if (sendActivated) await turn.onSendActivated();
+        throw new ChatGptWebAdapterError("Model check failed", {
+          status: 400, errorType: "invalid_request_error", code: "model_version_unavailable", retryable: false,
+        });
+      },
+    });
+    await expect(worker.runExclusive({
+      traceId: "retained-compact-model-check", capabilities: { localToolsEnabled: false },
+      conversationKey: "a".repeat(64), requireRetainedConversation: true, prepareResume() {},
+    })).rejects.toMatchObject({
+      code: "model_version_unavailable",
+      retainedConversationPreserved: launcherAcknowledged ? true : undefined,
+    });
+    expect(endStatuses).toEqual([expectedStatus]);
   } finally { server.stop(true); }
 });
 

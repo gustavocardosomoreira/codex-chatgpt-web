@@ -4757,7 +4757,8 @@ export class ChatGptBrowserWorker {
     });
     const surfaceId = lease.surfaceId;
     const reused = lease.reused === true;
-    let terminal: "completed" | "failed" | "aborted" = "completed";
+    let terminal: "completed" | "failed" | "aborted" | "compaction_not_sent" = "completed";
+    let retainedModelCheckFailed = false;
     let terminalMessage: string | undefined;
     let originalError: unknown;
     let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
@@ -4812,7 +4813,9 @@ export class ChatGptBrowserWorker {
           sendHeartbeat();
           await turn.onSubmitted?.();
         },
-      }, surfaceId, undefined, reused, lease.trackUsage === true, transactionId);
+      }, surfaceId, undefined, reused, lease.trackUsage === true, transactionId, () => {
+        retainedModelCheckFailed = true;
+      });
     } catch (error) {
       originalError = error;
       terminal = error instanceof ChatGptCompactionHandoffAccepted
@@ -4821,6 +4824,11 @@ export class ChatGptBrowserWorker {
         || (error instanceof ChatGptWebAdapterError && error.code === "client_cancelled")
         ? "aborted"
         : "failed";
+      if (terminal === "failed" && retainedModelCheckFailed && !turn.abortSignal?.aborted
+        && activityStage === "preparing" && error instanceof ChatGptWebAdapterError
+        && error.code === "model_version_unavailable") {
+        terminal = "compaction_not_sent";
+      }
       terminalMessage = error instanceof Error ? error.message.slice(0, 500) : String(error).slice(0, 500);
       throw error;
     } finally {
@@ -4845,6 +4853,10 @@ export class ChatGptBrowserWorker {
             { status: 401, errorType: "authentication_error", code: "chatgpt_sign_in_required", retryable: false },
           );
         }
+        if (terminal === "compaction_not_sent" && release.retainedConversationPreserved
+          && originalError instanceof ChatGptWebAdapterError) {
+          originalError.retainedConversationPreserved = true;
+        }
       } catch (controlError) {
         if (controlError instanceof ChatGptWebAdapterError
           && ["client_cancelled", "chatgpt_sign_in_required"].includes(controlError.code)) {
@@ -4865,6 +4877,7 @@ export class ChatGptBrowserWorker {
     reuseConversation = false,
     trackUsage = false,
     transactionId = `ctx_${randomUUID().replaceAll("-", "")}`,
+    onRetainedModelCheckFailed?: () => void,
   ): Promise<string> {
     if (turn.abortSignal?.aborted) throw new DOMException("ChatGPT web turn aborted", "AbortError");
     if ((turn.externalProgress !== undefined) !== (turn.completionFence !== undefined)) {
@@ -5117,7 +5130,20 @@ export class ChatGptBrowserWorker {
           stagingFamily,
         )
       );
-      let mode = await this.runStage(turn.traceId, "effort_selection", browserStageTimeouts.effortSelection, selectStagingMode);
+      const selectionPage = page;
+      const selectionUrl = onRetainedModelCheckFailed && reuseConversation && turn.requireRetainedConversation
+        ? page.url() : undefined;
+      let mode = await this.runStage(
+        turn.traceId, "effort_selection", browserStageTimeouts.effortSelection, selectStagingMode,
+      ).catch(error => {
+        // This is the initial selection, before attaching the control prompt or exposing Send.
+        if (selectionUrl !== undefined && turn.compaction
+          && error instanceof ChatGptWebAdapterError && error.code === "model_version_unavailable"
+          && page === selectionPage && !page.isClosed() && page.url() === selectionUrl) {
+          onRetainedModelCheckFailed?.();
+        }
+        throw error;
+      });
       await diagnostics.capture(page, "effort-selection-complete");
 
       // One receipt per physical Send, not per native tool call or stream attachment.

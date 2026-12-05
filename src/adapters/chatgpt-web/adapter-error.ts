@@ -7,6 +7,7 @@ export interface ChatGptWebAdapterErrorOptions {
   /** Only an observed rejection of the current browser submission may set this flag. */
   inputRejected?: boolean;
   rejectedMessageSize?: { chars: number; tokens: number };
+  retainedConversationPreserved?: boolean;
 }
 
 export class ChatGptWebAdapterError extends Error {
@@ -16,6 +17,8 @@ export class ChatGptWebAdapterError extends Error {
   readonly retryable: boolean;
   readonly inputRejected: boolean;
   rejectedMessageSize?: { chars: number; tokens: number };
+  /** Set only after the launcher returns a pre-Send compaction lease to ready. */
+  retainedConversationPreserved?: boolean;
 
   constructor(message: string, options: ChatGptWebAdapterErrorOptions) {
     super(message, options.cause === undefined ? undefined : { cause: options.cause });
@@ -26,6 +29,7 @@ export class ChatGptWebAdapterError extends Error {
     this.retryable = options.retryable;
     this.inputRejected = options.inputRejected === true;
     this.rejectedMessageSize = options.rejectedMessageSize;
+    if (options.retainedConversationPreserved) this.retainedConversationPreserved = true;
   }
 }
 

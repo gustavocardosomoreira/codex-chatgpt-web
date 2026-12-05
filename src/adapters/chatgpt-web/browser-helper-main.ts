@@ -328,6 +328,7 @@ async function run(message: RunMessage): Promise<void> {
         code: error.code,
         retryable: error.retryable,
         inputRejected: error.inputRejected,
+        ...(error.retainedConversationPreserved ? { retainedConversationPreserved: true } : {}),
         ...(error.rejectedMessageSize ? { rejectedMessageSize: error.rejectedMessageSize } : {}),
       } : {}),
     });

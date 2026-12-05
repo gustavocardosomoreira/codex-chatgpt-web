@@ -3648,6 +3648,28 @@ test("failed ChatGPT pages remain inspectable but lose turn ownership and cannot
   assert.equal(fixture.turnTabs.size, 0);
 });
 
+test("a retained compaction that failed before Send can reacquire the exact same tab", async () => {
+  const { fixture, tab, closed } = failedAutomaticTurnFixture();
+  tab.status = "ready";
+  tab.surfaceId = "retained-surface";
+  const compact = await fixture.beginTurn("compact", false, 778, tab.conversationKey, tab.connectorIdentity, true);
+  assert.equal(compact.reused, true);
+  assert.deepEqual(await fixture.endTurn("compact", 778, "compaction_not_sent", false, "Model verification failed"),
+    { cancelledByUser: false, retainedConversationPreserved: true });
+  const retry = await fixture.beginTurn("compact", false, 779, tab.conversationKey, tab.connectorIdentity, true);
+  assert.equal(retry.reused, true);
+  assert.equal(retry.surfaceId, compact.surfaceId);
+  assert.deepEqual(closed, []);
+});
+
+test("a pre-Send verdict cannot restore a lease that did not start retained compaction", async () => {
+  const { fixture, tab } = failedAutomaticTurnFixture();
+  assert.deepEqual(await fixture.endTurn(tab.traceId, tab.helperPid, "compaction_not_sent", false),
+    { cancelledByUser: false });
+  assert.equal(tab.status, "error");
+  assert.equal(tab.connectorBound, false);
+});
+
 test("failed pages cannot supply retained history and a same-trace retry gets a fresh document", async () => {
   const { fixture, tab, closed } = failedAutomaticTurnFixture();
   await fixture.endTurn(tab.traceId, tab.helperPid, "failed", false);
