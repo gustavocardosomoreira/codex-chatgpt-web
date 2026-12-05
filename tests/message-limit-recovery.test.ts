@@ -171,6 +171,67 @@ test("confirmed size rejection retries once on a fresh conversation with a small
   expect(learned).toEqual({ chars: 113_100, tokens: 29_900 });
 });
 
+test.each([
+  { kind: "ordinary", compact: false, lines: 830, rejected: { chars: 98_444, tokens: 36_024 } },
+  { kind: "compaction", compact: true, lines: 925, rejected: { chars: 110_347, tokens: 44_868 } },
+])("Sol 6.2 can retry a rejected $kind upload with large JSON tool results", async ({ compact, lines, rejected }) => {
+  const turn = { ...baseTurn(), modelFamily: "6.2" as const };
+  const retiredHandle = `request_${"a".repeat(32)}`;
+  const checkpoint = `${SUMMARY_PREFIX}\nCompleted source edits and pending validation`;
+  const outputs = Array.from({ length: 6 }, (_, index) =>
+    `fixture-${index} 😀 ${retiredHandle}\n` + '"field":"/fixture/path", "status":"ok",\n'.repeat(lines));
+  const parsed = parseRequest({
+    model: turn.modelId, reasoning: { effort: "high" },
+    input: [
+      ...(compact ? [{ type: "message", role: "user", content: checkpoint }] : []),
+      ...outputs.map((output, index) => ({ type: "function_call_output", call_id: `fixture-${index}`, output })),
+      { type: "message", role: "user", content: "Compare the tool results." },
+      ...(compact ? [{ type: "compaction_trigger" }] : []),
+    ],
+  });
+  parsed._chatgptModelFamily = turn.modelFamily;
+  const initial = compileChatGptWebPrompt(parsed, turn.capabilities, undefined, { experimentalMultipartParts: 6 });
+  expect(initial.multipart?.parts).toHaveLength(6);
+  const original = measureChatGptWebTransport(initial, parsed.modelId);
+  expect(original.estimatedInputTokens).toBeGreaterThan(195_000);
+  expect(original.estimatedInputTokens).toBeLessThan(240_000);
+
+  let limits: { chars: number; tokens: number } | undefined;
+  const answer = await runWithMessageLimitRecovery(turn, async candidate => {
+    if (!candidate.recoveryRetry) throw rejection(rejected);
+    const retried = compileBiggerContextPrompt(parsed, turn.capabilities, undefined, { messageLimits: limits });
+    expect(retried.multipart!.parts.length).toBeGreaterThan(6);
+    expect(retried.trimmedCompactionMessages).toBeUndefined();
+    const transport = measureChatGptWebTransport(retried, parsed.modelId);
+    expect(transport.estimatedInputTokens).toBeLessThan(240_000);
+    expect(transport.maxMessageChars).toBeLessThanOrEqual(limits!.chars);
+    expect(Math.max(transport.maxStageMessageTokens, transport.finalMessageTokens)).toBeLessThanOrEqual(limits!.tokens);
+    const retryRecords = retried.multipart!.parts.flatMap(part => JSON.parse(part).records);
+    const fragments = retryRecords.filter(record => record.kind === "tool_result_fragment");
+    expect(fragments.length).toBeGreaterThan(outputs.length);
+    const initialRecords = initial.multipart!.parts.flatMap(part => JSON.parse(part).records);
+    const restored = retryRecords.flatMap(record => {
+      if (record.kind !== "tool_result_fragment") return [record];
+      if (record.fragment_index !== 0) return [];
+      const { message_index } = record;
+      const group = fragments.filter(record => record.message_index === message_index);
+      expect(group.length).toBeGreaterThan(1);
+      expect(group.map(record => record.fragment_index)).toEqual(group.map((_record, index) => index));
+      expect(group.every(record => record.total_fragments === group.length)).toBeTrue();
+      expect(group.slice(1).every(record => record.message === undefined)).toBeTrue();
+      return [{
+        kind: "message", message_index,
+        message: { ...group[0].message, content: group.map(record => record.text).join("") },
+      }];
+    });
+    expect(restored).toEqual(initialRecords);
+    expect(restored.filter(record => record.message?.role === "tool_result").map(record => record.message.content))
+      .toEqual(outputs.map(output => output.replace(retiredHandle, "[retired request handle]")));
+    return "Recovered";
+  }, learned => { limits = learned; });
+  expect(answer).toBe("Recovered");
+}, 45_000);
+
 test("a fresh Launcher retry preflights its prompt before opening a tab", async () => {
   const provider: CodexProviderConfig = {
     adapter: "chatgpt-web",

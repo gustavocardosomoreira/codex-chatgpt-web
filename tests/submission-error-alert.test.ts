@@ -3,11 +3,14 @@ import { chromium } from "playwright-core";
 import { ChatGptSubmissionRejectionObserver } from "../src/adapters/chatgpt-web/browser-worker";
 
 const tooLong = "The message you submitted was too long, please edit it and resubmit.";
+const tooLongPortuguese = "A mensagem enviada era longa demais. Edite-a e reenvie.";
 
 test.skipIf(!process.env.CHATGPT_DOM_TEST_BROWSER).each([
   { label: "global", message: tooLong, inline: false },
-  { label: "inline and localized", message: "A mensagem enviada era longa demais. Edite-a e reenvie.", inline: true },
-])("a transient $label size alert survives until the next submission check", async ({ message, inline }) => {
+  { label: "inline and localized", message: tooLongPortuguese, inline: true },
+  { label: "inline with an English action", message: tooLong, inline: true, directText: true },
+  { label: "inline with a Portuguese action", message: tooLongPortuguese, inline: true, directText: true },
+])("a transient $label size alert survives until the next submission check", async ({ message, inline, directText }) => {
   const browser = await chromium.launch({ executablePath: process.env.CHATGPT_DOM_TEST_BROWSER, headless: true });
   const rejected = new AbortController();
   const observer = new ChatGptSubmissionRejectionObserver(error => rejected.abort(error));
@@ -21,7 +24,7 @@ test.skipIf(!process.env.CHATGPT_DOM_TEST_BROWSER).each([
     observer.begin(page);
     await observer.captureAlertBaseline();
     await page.evaluate(async () => { await fetch("/backend-api/f/conversation", { method: "POST" }); });
-    await page.evaluate(async ({ message, inline }) => {
+    await page.evaluate(async ({ message, inline, directText }) => {
       const root = document.querySelector("main")!;
       const turn = document.createElement("article");
       turn.dataset.turnKey = "submitted";
@@ -29,18 +32,22 @@ test.skipIf(!process.env.CHATGPT_DOM_TEST_BROWSER).each([
       root.append(turn);
       const alert = document.createElement("aside");
       alert.setAttribute("role", "alert");
-      const paragraph = document.createElement("p");
-      paragraph.textContent = message;
-      alert.append(paragraph);
+      if (directText) {
+        alert.append(document.createTextNode(message));
+      } else {
+        const paragraph = document.createElement("p");
+        paragraph.textContent = message;
+        alert.append(paragraph);
+      }
       if (inline) {
         const button = document.createElement("button");
-        button.textContent = "Editar";
+        button.textContent = message.startsWith("A mensagem") ? "Editar mensagem" : "Edit message";
         alert.append(button);
       }
       (inline ? turn : root).append(alert);
       await new Promise<void>(resolve => setTimeout(resolve, 0));
       alert.remove();
-    }, { message, inline });
+    }, { message, inline, directText });
     expect(await page.getByRole("alert").count()).toBe(0);
     expect(await observer.failure()).toMatchObject({ code: "context_length_exceeded", inputRejected: true });
     expect(rejected.signal.aborted).toBeTrue();
@@ -83,7 +90,11 @@ test.skipIf(!process.env.CHATGPT_DOM_TEST_BROWSER)("size alerts require a curren
     await other.evaluate(async () => { await fetch("/backend-api/f/conversation", { method: "POST" }); });
     expect(await observer.failure()).toBeUndefined();
     await page.locator("#new").evaluate(element => element.remove());
+    await page.evaluate(text => document.querySelector("main")!.insertAdjacentHTML("beforeend",
+      `<aside id="before-send" role="alert">${text}</aside>`), tooLong);
     await page.evaluate(async () => { await fetch("/backend-api/f/conversation", { method: "POST" }); });
+    expect(await observer.failure()).toBeUndefined();
+    await page.locator("#before-send").evaluate(element => element.remove());
     for (const markup of [
       `<div class="markdown"><aside role="alert">${tooLong}</aside></div>`,
       `<div data-turn-key="old-turn"><aside role="alert">${tooLong}</aside></div>`,
@@ -91,6 +102,8 @@ test.skipIf(!process.env.CHATGPT_DOM_TEST_BROWSER)("size alerts require a curren
       `<div contenteditable="true"><aside role="alert">${tooLong}</aside></div>`,
       `<aside role="alert" hidden>${tooLong}</aside>`,
       `<aside role="alert" style="visibility:hidden">${tooLong}</aside>`,
+      `<aside role="alert"><button>${tooLong}</button></aside>`,
+      `<aside role="alert"><div class="markdown">${tooLong}</div><button>Edit</button></aside>`,
       `<aside role="alert">The model said: ${tooLong}</aside>`,
       `<div>${tooLong}</div>`,
     ]) {

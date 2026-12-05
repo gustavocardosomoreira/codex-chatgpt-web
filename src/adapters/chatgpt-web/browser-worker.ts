@@ -504,30 +504,40 @@ export class ChatGptSubmissionRejectionObserver {
       const initialTurns = new WeakSet(turns);
       const initialTurnIds = new Set(turns.map(turnIdentity));
       initialTurnIds.delete(null);
+      const excludedContent = '.markdown, [data-markdown-text-style], [data-message-author-role], [data-user-message-bubble], [contenteditable="true"], [hidden], [inert], [aria-hidden="true"]';
       const isSizeError = (element: HTMLElement) => {
-        if (element.closest('.markdown, [data-markdown-text-style], [data-message-author-role], [data-user-message-bubble], [contenteditable="true"], [inert], [aria-hidden="true"]')) return false;
+        const visibility = { checkOpacity: true, checkVisibilityCSS: true };
+        if (element.closest(excludedContent) || !element.checkVisibility(visibility)) return false;
         const turn = element.closest(turnSelector);
         if (turn) {
           if (initialTurns.has(turn) || initialTurnIds.has(turnIdentity(turn))) return false;
           const bubble = turn.querySelector('[data-user-message-bubble], [data-message-author-role="user"]');
           if (!bubble || !(bubble.compareDocumentPosition(element) & Node.DOCUMENT_POSITION_FOLLOWING)) return false;
         }
-        const matches = (candidate: HTMLElement) => {
-          if (!candidate.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
-          const message = candidate.innerText.trim().replace(/\s+/g, " ");
-          return /^(?:The message you submitted was too long(?:, please edit it and resubmit)?\.|A mensagem enviada era longa demais\. Edite-a e reenvie\.)$/i.test(message);
-        };
-        // The inline product card can put an action alongside its error message.
-        return matches(element) || (element.querySelector('button, [role="button"]') !== null
-          && [...element.querySelectorAll<HTMLElement>("p, span, div")].some(candidate =>
-            !candidate.closest('button, [role="button"], [hidden], [aria-hidden="true"]') && matches(candidate)));
+        // The card can place the message directly beside the action or wrap it in an element.
+        const text = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+        const messageParts: string[] = [];
+        for (let node = text.nextNode(); node; node = text.nextNode()) {
+          const parent = node.parentElement;
+          if (parent && !parent.closest(`button, [role="button"], ${excludedContent}`)
+            && parent.checkVisibility(visibility)) messageParts.push(node.textContent ?? "");
+        }
+        const message = messageParts.join(" ").trim().replace(/\s+/g, " ");
+        return /^(?:The message you submitted was too long(?:, please edit it and resubmit)?\.|A mensagem enviada era longa demais\. Edite-a e reenvie\.)$/i.test(message);
       };
       const alerts = () => [...document.querySelectorAll<HTMLElement>('[role="alert"]')];
       const initial = new WeakSet(alerts().filter(isSizeError));
+      const visibleErrors = new WeakSet<HTMLElement>();
       let lastSeenAt = -Infinity;
       const scan = (candidates: Iterable<HTMLElement>) => {
-        if (Array.from(candidates).some(element => element.isConnected && !initial.has(element) && isSizeError(element))) {
-          lastSeenAt = performance.timeOrigin + performance.now();
+        for (const element of candidates) {
+          if (initial.has(element)) continue;
+          if (!element.isConnected || !isSizeError(element)) {
+            visibleErrors.delete(element);
+          } else if (!visibleErrors.has(element)) {
+            visibleErrors.add(element);
+            lastSeenAt = performance.timeOrigin + performance.now();
+          }
         }
       };
       const observer = new MutationObserver(mutations => {
@@ -544,6 +554,7 @@ export class ChatGptSubmissionRejectionObserver {
         for (const mutation of mutations) {
           collect(mutation.target, mutation.type === "attributes");
           mutation.addedNodes.forEach(node => collect(node, true));
+          mutation.removedNodes.forEach(node => collect(node, true));
         }
         scan(candidates);
       });

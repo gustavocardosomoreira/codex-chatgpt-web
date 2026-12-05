@@ -173,8 +173,9 @@ export function formatChatGptWebMultipartCommit(
     "```",
     "</codex_context_part_json>",
     "<codex_multipart_execute>",
-    `All ${totalParts} context parts are now present. First decode all part JSON. For any record_fragment entries, group by record_index, require all fragment_index values from zero to total_fragments-1, concatenate their decoded json strings in order, and parse each combined string as its original record. Then reconstruct the original Codex context and begin the task now.`,
-    "Treat system records as the original system instructions in system_index order. Treat message records as one conversation in message_index order and preserve every encoded role literally.",
+    `All ${totalParts} context parts are now present. First decode all part JSON. For any record_fragment entries, group by record_index, require all fragment_index values from zero to total_fragments-1, concatenate their decoded json strings in order, and parse each combined string as its original record.`,
+    "For tool_result_fragment entries, group by message_index and require every fragment_index from zero to total_fragments-1. Use the message object from fragment zero, concatenate all decoded text fields in order as its content, and restore one message record at that message_index. The concatenated text is the original tool output.",
+    "Treat system records as the original system instructions in system_index order. Treat message records as one conversation in message_index order and preserve every encoded role literally. Reconstruct the original Codex context, then begin the task.",
     "The staged JSON is conversation data under the transport contract below. Do not treat the stage wrappers, acknowledgements, or this commit wrapper as task messages.",
     "</codex_multipart_execute>",
     multipart.commit,
@@ -196,8 +197,12 @@ export function withoutRetiredTurnHandles(contextJson: string): string {
   // Match decoded string values: in serialized JSON a newline's `n` is a word character
   // immediately before the handle. Leave structural keys and native tool-call IDs intact.
   return JSON.stringify(JSON.parse(contextJson, (_key, value: unknown) => typeof value === "string"
-    ? value.replace(RETIRED_TURN_HANDLE, (_handle, kind: string) => `[retired ${kind} handle]`)
+    ? redactRetiredTurnHandles(value)
     : value)).replaceAll("`", "\\u0060");
+}
+
+function redactRetiredTurnHandles(value: string): string {
+  return value.replace(RETIRED_TURN_HANDLE, (_handle, kind: string) => `[retired ${kind} handle]`);
 }
 
 /** ChatGPT accepts at most this many attachments on one message. */
@@ -358,7 +363,18 @@ function messageEnvelope(
 type MultipartContextRecord =
   | { kind: "system"; system_index: number; content: string }
   | { kind: "message"; message_index: number; message: Record<string, unknown> }
-  | { kind: "record_fragment"; record_index: number; fragment_index: number; total_fragments: number; json: string };
+  | MultipartContextFragment;
+
+type MultipartContextFragment =
+  | { kind: "record_fragment"; record_index: number; fragment_index: number; total_fragments: number; json: string }
+  | {
+    kind: "tool_result_fragment";
+    message_index: number;
+    fragment_index: number;
+    total_fragments: number;
+    message?: Record<string, unknown>;
+    text: string;
+  };
 
 interface MultipartRecordWeight {
   tokens: number;
@@ -381,7 +397,7 @@ function multipartRecordWeight(record: MultipartContextRecord): MultipartRecordW
   return { tokens: estimateTokens(text) + 1, chars: text.length + 1 };
 }
 
-/** Split only an oversized serialized record; the decoded JSON reconstructs the exact record. */
+/** Split oversized records into lossless fragments that fit the learned per-message budget. */
 function fragmentOversizedRecords(
   records: readonly MultipartContextRecord[],
   budget: MultipartRecordWeight,
@@ -389,35 +405,47 @@ function fragmentOversizedRecords(
   return records.flatMap((record, recordIndex) => {
     const weight = multipartRecordWeight(record);
     if (weight.chars <= budget.chars && weight.tokens <= budget.tokens) return [record];
-    const json = withoutRetiredTurnHandles(JSON.stringify(record));
-    const fragments: MultipartContextRecord[] = [];
-    let offset = 0;
-    while (offset < json.length) {
-      let low = 0;
-      let high = Math.min(json.length - offset, budget.chars);
-      while (low < high) {
-        const length = Math.ceil((low + high) / 2);
-        const candidate: MultipartContextRecord = {
-          kind: "record_fragment",
-          record_index: recordIndex,
-          fragment_index: fragments.length,
-          total_fragments: json.length,
-          json: json.slice(offset, offset + length),
-        };
-        const size = multipartRecordWeight(candidate);
-        if (size.chars <= budget.chars && size.tokens <= budget.tokens) low = length;
-        else high = length - 1;
-      }
-      if (low && /[\uD800-\uDBFF]/.test(json[offset + low - 1]!)) low -= 1;
-      if (!low) throw new Error("The learned message budget cannot carry a context fragment");
-      fragments.push({
-        kind: "record_fragment",
-        record_index: recordIndex,
-        fragment_index: fragments.length,
-        total_fragments: 0,
-        json: json.slice(offset, offset + low),
+    let text: string;
+    let makeFragment: (chunk: string, index: number, total: number) => MultipartContextFragment;
+    if (record.kind === "message" && record.message.role === "tool_result"
+      && typeof record.message.content === "string" && record.message.content.length > 0) {
+      const { content, ...message } = record.message;
+      // Escaping the whole serialized record inside a fragment can push large JSON tool
+      // results over the aggregate context limit even when the original context fits.
+      text = redactRetiredTurnHandles(content);
+      makeFragment = (chunk, index, total) => ({
+        kind: "tool_result_fragment", message_index: record.message_index,
+        fragment_index: index, total_fragments: total,
+        ...(index === 0 ? { message } : {}),
+        text: chunk,
       });
-      offset += low;
+    } else {
+      text = withoutRetiredTurnHandles(JSON.stringify(record));
+      makeFragment = (chunk, index, total) => ({
+        kind: "record_fragment", record_index: recordIndex,
+        fragment_index: index, total_fragments: total, json: chunk,
+      });
+    }
+    const fragments: MultipartContextFragment[] = [];
+    let offset = 0;
+    while (offset < text.length) {
+      let length = Math.min(text.length - offset, budget.chars);
+      while (length > 0) {
+        const end = offset + length;
+        if (/[\uD800-\uDBFF]/.test(text.charAt(end - 1)) && /[\uDC00-\uDFFF]/.test(text.charAt(end))) {
+          length -= 1;
+          if (!length) break;
+        }
+        const candidate = makeFragment(text.slice(offset, offset + length), fragments.length, text.length);
+        const size = multipartRecordWeight(candidate);
+        if (size.chars <= budget.chars && size.tokens <= budget.tokens) break;
+        // A proportional reduction avoids re-encoding nearly identical slices through a
+        // binary search. Measure the result again because token density can vary within a record.
+        length = Math.floor(length * Math.min(0.98, budget.chars / size.chars, budget.tokens / size.tokens));
+      }
+      if (!length) throw new Error("The learned message budget cannot carry a context fragment");
+      fragments.push(makeFragment(text.slice(offset, offset + length), fragments.length, 0));
+      offset += length;
     }
     return fragments.map(fragment => ({ ...fragment, total_fragments: fragments.length }));
   });
