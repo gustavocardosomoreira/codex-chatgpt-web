@@ -3,9 +3,8 @@ import {
   chatGptModelOption,
   chatGptLockedEffortPanel,
   openChatGptModelRows,
-  parseChatGptEffortSliderState,
   parseChatGptModelAnnouncement,
-  readChatGptModelAnnouncements,
+  readChatGptModelPickerEvidence,
 } from "../../chatgpt-ui/model-picker";
 import type { ChatGptWebAdapterEffort, ChatGptWebModelFamily } from "../../chatgpt-web-models";
 import { ChatGptWebAdapterError } from "./adapter-error";
@@ -119,13 +118,11 @@ export async function assertChatGptModelFamily(
   const deadline = Date.now() + settleMs;
   do {
     const option = await familyOption(menu, family, effort);
-    const checked = await option.count() === 1 && await option.getAttribute("aria-checked") === "true";
-    const state = parseChatGptEffortSliderState(
-      await menu.slider.getAttribute("aria-valuemin"), await menu.slider.getAttribute("aria-valuemax"),
-      await menu.slider.getAttribute("aria-valuenow"),
-    );
-    const descriptions = await readChatGptModelAnnouncements(menu.slider);
-    if (checked && state && state.value === state.min + effortIndex && chatGptModelFamilyMatches(descriptions, family, effort)) return;
+    const checked = await option.evaluateAll(rows => rows.length === 1 && rows[0]?.getAttribute("aria-checked") === "true");
+    const evidence = await readChatGptModelPickerEvidence(menu.slider).catch(cause => { throw familyError(family, cause); });
+    const state = evidence?.state;
+    if (checked && state && state.value === state.min + effortIndex
+      && chatGptModelFamilyMatches(evidence.descriptions, family, effort)) return;
     if (Date.now() >= deadline) break;
     await new Promise(resolve => setTimeout(resolve, 50));
   } while (true);

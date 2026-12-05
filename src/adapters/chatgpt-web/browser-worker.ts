@@ -2382,19 +2382,23 @@ export class ChatGptBrowserWorker {
     };
     await this.assertSelectedEffort(page, selectedMode, false);
     const confirmation = await activateChatGptEffortMenu(page, currentEffort);
-    await confirmation.slider.waitFor({ state: "attached", timeout: 5_000 });
-    const confirmedState = await readAvailableEffort(confirmation.sliderContainer, confirmation.menu);
-    if (confirmedState.min !== initialMin || confirmedState.value !== targetValue) {
-      throw chatGptModelControlUnavailableAdapterError("ChatGPT did not persist the requested effort after closing its menu");
+    try {
+      await confirmation.slider.waitFor({ state: "attached", timeout: 5_000 });
+      const confirmedState = await readAvailableEffort(confirmation.sliderContainer, confirmation.menu);
+      if (confirmedState.min !== initialMin || confirmedState.value !== targetValue) {
+        throw chatGptModelControlUnavailableAdapterError("ChatGPT did not persist the requested effort after closing its menu");
+      }
+      if (modelFamily) await assertChatGptModelFamily(confirmation, modelFamily, mode.effort, uiEffortIndex, 1_000);
+      // A bare 'Pro' trigger does not identify the family selected by ChatGPT's Latest option.
+      // Unknown evidence remains visible as unclassified Pro usage in Limits.
+      if (trackUsage) {
+        selectedMode.usageModel = await readChatGptUsageModel(confirmation.slider, mode.effort === "max")
+          .catch(() => mode.effort === "max" ? "pro-unknown" as const : "other" as const);
+      }
+    } finally {
+      // A retained turn may reuse this page immediately after verification fails.
+      await page.keyboard.press("Escape").catch(() => {});
     }
-    if (modelFamily) await assertChatGptModelFamily(confirmation, modelFamily, mode.effort, uiEffortIndex, 1_000);
-    // A bare 'Pro' trigger does not identify the family selected by ChatGPT's Latest option.
-    // Unknown evidence remains visible as unclassified Pro usage in Limits.
-    if (trackUsage) {
-      selectedMode.usageModel = await readChatGptUsageModel(confirmation.slider, mode.effort === "max")
-        .catch(() => mode.effort === "max" ? "pro-unknown" as const : "other" as const);
-    }
-    await page.keyboard.press("Escape");
     await settleChatGptUi();
     await this.assertSelectedEffort(page, selectedMode, false);
     await captureDiagnostic?.("effort-selection-confirmed");

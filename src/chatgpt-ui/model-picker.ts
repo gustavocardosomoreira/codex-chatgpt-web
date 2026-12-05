@@ -122,9 +122,14 @@ export function parseChatGptModelAnnouncement(text: string): {
   return { version: match[1]!, ...(match[2] ? { name: match[2].toLowerCase() } : {}), mode: canonicalMode };
 }
 
-/** Read model evidence only from the slider's own active picker. */
-export async function readChatGptModelAnnouncements(slider: Locator): Promise<string[]> {
-  return slider.evaluate(element => {
+/** Read the effort and model evidence in one snapshot of the active picker. */
+export async function readChatGptModelPickerEvidence(slider: Locator): Promise<{
+  state: ChatGptEffortSliderState | undefined;
+  descriptions: string[];
+} | undefined> {
+  const snapshot = await slider.evaluateAll(elements => {
+    if (elements.length !== 1) return undefined;
+    const element = elements[0]!;
     const doc = element.ownerDocument;
     const descriptions = (element.closest('[role="menuitem"]')?.getAttribute("aria-describedby") ?? "")
       .split(/\s+/).filter(Boolean).map(id => doc.getElementById(id)?.textContent ?? "");
@@ -155,8 +160,20 @@ export async function readChatGptModelAnnouncements(slider: Locator): Promise<st
       }
       descriptions.push(words.join(" "));
     }
-    return descriptions;
+    return {
+      min: element.getAttribute("aria-valuemin"),
+      max: element.getAttribute("aria-valuemax"),
+      value: element.getAttribute("aria-valuenow"),
+      descriptions,
+    };
   });
+  if (!snapshot) return undefined;
+  const { min, max, value, descriptions } = snapshot;
+  return { state: parseChatGptEffortSliderState(min, max, value), descriptions };
+}
+
+export async function readChatGptModelAnnouncements(slider: Locator): Promise<string[]> {
+  return (await readChatGptModelPickerEvidence(slider))?.descriptions ?? [];
 }
 
 export interface ChatGptEffortSliderState {

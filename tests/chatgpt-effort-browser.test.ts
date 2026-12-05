@@ -26,6 +26,10 @@ test.skipIf(!process.env.CHATGPT_DOM_TEST_BROWSER)("GPT-5.6 Pro verifies the spl
     await page.locator("#effort-label").evaluate(element => { element.textContent = "6 Pro"; });
     const failure = await assertChatGptModelFamily(menu, "5.6", "max", 4).then(() => undefined, error => error);
     expect(failure).toMatchObject({ code: "model_version_unavailable", retryable: false });
+    // A disappearing slider must produce the same pre-Send error, without a locator timeout.
+    await menu.slider.evaluate(element => element.remove());
+    await expect(assertChatGptModelFamily(menu, "5.6", "max", 4))
+      .rejects.toMatchObject({ code: "model_version_unavailable", retryable: false });
   } finally { await browser.close(); }
 }, 15_000);
 
