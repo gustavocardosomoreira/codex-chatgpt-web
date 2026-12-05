@@ -3689,6 +3689,63 @@ test("failed pages cannot supply retained history and a same-trace retry gets a 
   assert.equal([...fixture.turnTabs.values()].filter(item => item.traceId === tab.traceId).length, 1);
 });
 
+function recoveryTab(fixture, closed, id, traceId, helperPid = 777) {
+  const tab = {
+    id, traceId, helperPid, status: "running", interactionMode: "automatic", bootstrapReady: true,
+    view: { webContents: {
+      isDestroyed: () => false, setBackgroundThrottling() {}, close: () => closed.push(id),
+    } },
+  };
+  fixture.turnTabs.set(id, tab);
+  return tab;
+}
+
+test("only completed recovery releases size-rejected ancestor tabs", async () => {
+  const { fixture, tab, closed } = failedAutomaticTurnFixture();
+  tab.traceId = "recovery-base";
+  await fixture.endTurn(tab.traceId, tab.helperPid, "failed", false, undefined, false, false, { sizeRejected: true });
+  const retry1 = recoveryTab(fixture, closed, "retry-1", "recovery-base_size1");
+  await fixture.endTurn(retry1.traceId, retry1.helperPid, "failed", false, undefined, false, false, { sizeRejected: true });
+  const nonSizeFailure = recoveryTab(fixture, closed, "retry-2", "recovery-base_size2");
+  await fixture.endTurn(nonSizeFailure.traceId, nonSizeFailure.helperPid, "failed", false);
+  const unrelated = recoveryTab(fixture, closed, "unrelated", "unrelated-base_size1");
+  await fixture.endTurn(unrelated.traceId, unrelated.helperPid, "failed", false, undefined, false, false, { sizeRejected: true });
+  const retry = recoveryTab(fixture, closed, "retry-3", "recovery-base_size3");
+  fixture.selectedTabId = retry.id;
+  assert.deepEqual(closed, []);
+  await fixture.endTurn(retry.traceId, retry.helperPid, "completed", false, undefined, false, false, { recoveryCompleted: true });
+  assert.deepEqual(closed, [tab.id, retry1.id, retry.id]);
+  assert.equal(fixture.turnTabs.get(nonSizeFailure.id), nonSizeFailure);
+  assert.equal(fixture.turnTabs.get(unrelated.id), unrelated);
+});
+
+test("recovery completion checks ownership and preserves predecessors owned by another helper", async () => {
+  const { fixture, tab, closed } = failedAutomaticTurnFixture();
+  tab.traceId = "recovery-owner";
+  tab.helperPid = 778;
+  await fixture.endTurn(tab.traceId, tab.helperPid, "failed", false, undefined, false, false, { sizeRejected: true });
+  const retry = recoveryTab(fixture, closed, "retry", "recovery-owner_size1");
+  await assert.rejects(() => fixture.endTurn(retry.traceId, 778, "completed", false, undefined, false, false, { recoveryCompleted: true }), /helper ownership mismatch/);
+  await fixture.endTurn(retry.traceId, retry.helperPid, "completed", false, undefined, false, false, { recoveryCompleted: true });
+  assert.deepEqual(closed, [retry.id]);
+  assert.equal(fixture.turnTabs.get(tab.id), tab);
+});
+
+test("aborted, authentication-failed, or ordinary completions cannot clean recovery ancestors", async () => {
+  for (const kind of ["aborted", "authentication", "cancelled", "ordinary"]) {
+    const { fixture, tab, closed } = failedAutomaticTurnFixture();
+    tab.traceId = "recovery-base";
+    await fixture.endTurn(tab.traceId, tab.helperPid, "failed", false, undefined, false, false, { sizeRejected: true });
+    const retry = recoveryTab(fixture, closed, "retry", "recovery-base_size1");
+    if (kind === "authentication") retry.authenticationRequired = true;
+    if (kind === "cancelled") fixture.userCancelledTurnOwners.set(retry.traceId, retry.helperPid);
+    await fixture.endTurn(retry.traceId, retry.helperPid, kind === "aborted" ? "aborted" : "completed",
+      false, undefined, false, false, { recoveryCompleted: kind !== "ordinary" });
+    assert.equal(fixture.turnTabs.get(tab.id), tab, kind);
+    assert.ok(!closed.includes(tab.id), kind);
+  }
+});
+
 test("failed pages free capacity before reusable conversations without evicting active error states", async () => {
   const { fixture, tab, closed } = failedAutomaticTurnFixture();
   await fixture.endTurn(tab.traceId, tab.helperPid, "failed", false);

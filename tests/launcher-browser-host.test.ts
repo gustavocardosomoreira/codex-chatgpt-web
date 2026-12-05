@@ -294,6 +294,43 @@ test("launcher turn control sends authenticated lifecycle events", async () => {
   }
 });
 
+test("launcher turn end reports successful recovery for the retry owner", async () => {
+  let received: { url?: string; authorization?: string; body?: unknown } = {};
+  const server = createServer(async (request, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(Buffer.from(chunk));
+    received = {
+      url: request.url,
+      authorization: request.headers.authorization,
+      body: JSON.parse(Buffer.concat(chunks).toString("utf8")),
+    };
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end('{"ok":true,"cancelledByUser":false}\n');
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  try {
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("test server has no port");
+    const path = descriptorFile(`http://127.0.0.1:${address.port}`);
+    await expect(notifyLauncherTurn(path, {
+      phase: "end",
+      traceId: "retry-trace_size2",
+      helperPid: process.pid,
+      status: "completed", recoveryCompleted: true,
+    })).resolves.toEqual({ cancelledByUser: false });
+    expect(received).toEqual({
+      url: "/v1/turn/end",
+      authorization: "Bearer launcher-control-token-0123456789abcdefghijklmnop",
+      body: { phase: "end", traceId: "retry-trace_size2", helperPid: process.pid, status: "completed", recoveryCompleted: true },
+    });
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
 test("launcher retained-conversation release uses its authenticated exact-key endpoint", async () => {
   let received: { url?: string; authorization?: string; body?: unknown } = {};
   const server = createServer(async (request, response) => {

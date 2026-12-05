@@ -155,8 +155,12 @@ test("confirmed size rejection retries once on a fresh conversation with a small
   let learned: { chars: number; tokens: number } | undefined;
   const result = await runWithMessageLimitRecovery(turn, async next => {
     attempts += 1;
-    if (attempts === 1) throw rejection();
+    if (attempts === 1) {
+      expect(next.recoveryRetry).toBeUndefined();
+      throw rejection();
+    }
     expect(next.traceId).toBe(`${turn.traceId}_size1`);
+    expect(next.recoveryRetry).toBeTrue();
     expect(next.conversationKey).toBeUndefined();
     expect(next.retainConversation).toBeFalse();
     expect(next.prepareResume).toBeUndefined();

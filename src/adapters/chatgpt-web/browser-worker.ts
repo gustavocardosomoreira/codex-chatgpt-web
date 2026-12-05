@@ -913,6 +913,8 @@ export interface BrowserTurn {
   retainConversation?: boolean;
   requireRetainedConversation?: boolean;
   conversationKey?: string;
+  /** A confirmed size rejection forced this turn to restart in a fresh conversation. */
+  recoveryRetry?: true;
   onPreparedSelected?: (reused: boolean, transactionId?: string) => void | Promise<void>;
   abortSignal?: AbortSignal;
   onHeartbeat?: () => void;
@@ -4840,6 +4842,11 @@ export class ChatGptBrowserWorker {
           traceId: turn.traceId,
           helperPid: process.pid,
           status: terminal,
+          ...(terminal === "completed" && turn.recoveryRetry && !turn.abortSignal?.aborted
+            ? { recoveryCompleted: true } : {}),
+          ...(terminal === "failed" && originalError instanceof ChatGptWebAdapterError
+            && originalError.inputRejected && originalError.rejectedMessageSize
+            ? { sizeRejected: true } : {}),
           ...(terminalMessage ? { message: terminalMessage } : {}),
           ...(terminal === "completed" && turn.retainConversation ? { retain: true } : {}),
           ...(terminal === "completed" && (turn.nativeConnector || turn.capabilities.localToolsEnabled)

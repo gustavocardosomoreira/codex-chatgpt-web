@@ -751,6 +751,45 @@ test("browser control server releases only ready tabs for an authenticated conve
   }
 });
 
+test("browser control server authenticates and validates terminal recovery flags", async () => {
+  const calls = [];
+  const server = await new BrowserControlServer({
+    logger: { info() {}, warn() {} },
+    getBrowserHost: () => ({
+      endTurn(...args) {
+        calls.push(args);
+        return { cancelledByUser: false };
+      },
+    }),
+    getPreferences: () => ({}),
+  }).start();
+  const descriptor = server.descriptor();
+  const body = { traceId: "retry-trace_size2", helperPid: process.pid };
+  const post = (data, headers = {}) => fetch(descriptor.endpoint + "/v1/turn/end", {
+    method: "POST",
+    headers: { "content-type": "application/json", ...headers },
+    body: JSON.stringify({ ...body, ...data }),
+  });
+  const auth = { authorization: "Bearer " + descriptor.token };
+  try {
+    assert.equal((await post({ status: "completed", recoveryCompleted: true })).status, 401);
+    assert.equal((await post({ status: "failed", recoveryCompleted: true }, auth)).status, 400);
+    assert.equal((await post({ status: "completed", sizeRejected: true }, auth)).status, 400);
+    assert.equal((await post({ status: "completed", recoveryCompleted: "yes" }, auth)).status, 400);
+    assert.equal(calls.length, 0);
+    assert.equal((await post({ status: "failed", sizeRejected: true }, auth)).status, 200);
+    const response = await post({ status: "completed", recoveryCompleted: true }, auth);
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { ok: true, cancelledByUser: false });
+    assert.deepEqual(calls.map(args => args.at(-1)), [
+      { recoveryCompleted: false, sizeRejected: true },
+      { recoveryCompleted: true, sizeRejected: false },
+    ]);
+  } finally {
+    await server.close();
+  }
+});
+
 test("browser control server rejects malformed retained-conversation contracts", async () => {
   const server = await new BrowserControlServer({
     logger: { info() {}, warn() {} },

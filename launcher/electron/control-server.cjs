@@ -346,6 +346,12 @@ class BrowserControlServer {
         if (!["completed", "failed", "aborted", "compaction_not_sent"].includes(body.status)) {
           throw new Error("turn status is invalid");
         }
+        if (body.recoveryCompleted !== undefined && (body.recoveryCompleted !== true || body.status !== "completed")) {
+          throw new Error("recovery completion flag is invalid");
+        }
+        if (body.sizeRejected !== undefined && (body.sizeRejected !== true || body.status !== "failed")) {
+          throw new Error("size rejection flag is invalid");
+        }
         const release = await host.endTurn(
           body.traceId,
           body.helperPid,
@@ -354,6 +360,9 @@ class BrowserControlServer {
           body.message,
           body.retain === true,
           body.connectorBound === true,
+          ...(body.recoveryCompleted || body.sizeRejected ? [{
+            recoveryCompleted: body.recoveryCompleted === true, sizeRejected: body.sizeRejected === true,
+          }] : []),
         );
         this.logger.info("browser.turn_ended", { traceId: body.traceId, status: body.status });
         writeJson(response, 200, { ok: true, ...release });

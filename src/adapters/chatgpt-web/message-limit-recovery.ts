@@ -61,6 +61,7 @@ export async function runWithMessageLimitRecovery(
         retainConversation: false,
         requireRetainedConversation: false,
         conversationKey: undefined,
+        recoveryRetry: true,
       };
     }
   }

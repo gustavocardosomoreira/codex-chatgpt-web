@@ -29,9 +29,8 @@ test.each([false, true])("size recovery crosses real IPC, including a second rej
     let attempts = 0;
     let originalRecordsHash;
     const recordsHash = records => createHash("sha256").update(JSON.stringify(records)).digest("hex");
-    ChatGptBrowserWorker.prototype.run = async function(turn) {
+    ChatGptBrowserWorker.prototype.runBrowserTurn = async function(turn) {
       attempts++;
-      await turn.onPreparedSelected(false);
       const prepared = await turn.prepare();
       if (attempts === 1) {
         if (${large}) {
@@ -46,6 +45,7 @@ test.each([false, true])("size recovery crosses real IPC, including a second rej
       }
       if (${large} && attempts === 2) {
         if (prepared.multipart?.parts.length !== 6) throw new Error("Expected first retry in six parts");
+        await turn.onSubmitted();
         throw new ChatGptWebAdapterError("Observed final-part HTTP 413", {
           status: 400, errorType: "invalid_request_error", code: "context_length_exceeded",
           retryable: false, inputRejected: true,
@@ -78,16 +78,29 @@ test.each([false, true])("size recovery crosses real IPC, including a second rej
           ? JSON.parse(record.sort((a,b) => a.fragment_index - b.fragment_index).map(fragment => fragment.json).join("")) : record);
         if (recordsHash(restored) !== originalRecordsHash) throw new Error("Canonical context changed during recovery");
       }
+      await turn.onSubmitted();
       turn.onTextDelta("Recovered through IPC");
       return "Recovered through IPC";
     };
     await import(${JSON.stringify(new URL("../src/adapters/chatgpt-web/browser-helper-main.ts", import.meta.url).href)});
   `);
+  const lifecycle: Array<Record<string, unknown>> = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(request) {
+      const body = await request.json() as Record<string, unknown>;
+      if (body.phase !== "heartbeat") lifecycle.push(body);
+      if (body.phase === "start") {
+        return Response.json({ surfaceId: "launcher_surface_id_0123456789AB", reused: false, connectorBound: false });
+      }
+      return Response.json({ cancelledByUser: false });
+    },
+  });
   const descriptorPath = join(root, "launcher.json");
   writeFileSync(descriptorPath, JSON.stringify({
     version: 3, kind: LAUNCHER_BROWSER_HOST_KIND, profile: "production", pid: process.pid,
     endpoint: "http://127.0.0.1:39001",
-    control: { endpoint: "http://127.0.0.1:39002", token: "launcher-control-token-0123456789abcdefghijklmnop" },
+    control: { endpoint: `http://127.0.0.1:${server.port}`, token: "launcher-control-token-0123456789abcdefghijklmnop" },
     helper: { executable: process.execPath, script: helper },
     partition: "persist:codex-web-gpt-chatgpt", idleUrl: LAUNCHER_BROWSER_IDLE_URL,
     surfaceId: "launcher_surface_id_0123456789AB",
@@ -126,8 +139,21 @@ test.each([false, true])("size recovery crosses real IPC, including a second rej
     expect(messageLimits).toEqual(large ? { chars: 80399, tokens: 23892 } : { chars: 135205, tokens: 36884 });
     if (large) expect(preparedParts).toEqual([2, 6, 8]);
     expect(deltas).toEqual(["Recovered through IPC"]);
+    const retryTraceId = `abcdef654321_size${large ? 2 : 1}`;
+    expect(lifecycle.map(event => event.phase)).toEqual([
+      "start", "end", ...(large ? ["start", "end"] : []), "start", "end",
+    ]);
+    const ends = lifecycle.filter(event => event.phase === "end");
+    for (const failure of ends.slice(0, -1)) {
+      expect(failure).toMatchObject({ status: "failed", sizeRejected: true });
+      expect(failure.recoveryCompleted).toBeUndefined();
+    }
+    expect(ends.at(-1)).toMatchObject({ traceId: retryTraceId, helperPid: lifecycle.at(-2)?.helperPid, status: "completed", recoveryCompleted: true });
+    expect(ends.at(-1)?.sizeRejected).toBeUndefined();
+    expect(ends.at(-1)?.helperPid).not.toBe(process.pid);
   } finally {
     await client.close();
+    await server.stop(true);
   }
 }, 30_000);
 

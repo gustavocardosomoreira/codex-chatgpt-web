@@ -2629,6 +2629,44 @@ class BrowserHost {
     return { surfaceId: tab.surfaceId, tabId: tab.id, reused: false, connectorBound: false };
   }
 
+  releaseFailedRecoveryTabs(traceId, helperPid) {
+    const retryTab = [...this.turnTabs.values()].find((tab) => tab.traceId === traceId);
+    if (!retryTab) throw new Error(`Browser turn ownership mismatch: no browser tab owns ${traceId}`);
+    if (retryTab.helperPid !== helperPid) {
+      throw new Error(`Browser helper ownership mismatch: expected ${retryTab.helperPid}, received ${helperPid}`);
+    }
+    if (retryTab.status !== "running" || retryTab.interactionMode !== "automatic") {
+      throw new Error(`Browser turn ${traceId} is not an active automatic recovery retry`);
+    }
+
+    const match = /^(.+)_size([1-3])$/.exec(traceId);
+    if (!match) return 0;
+    const [, baseTraceId, attemptValue] = match;
+    const attempt = Number(attemptValue);
+    const predecessorTraceIds = [
+      baseTraceId,
+      ...Array.from({ length: attempt - 1 }, (_, index) => `${baseTraceId}_size${index + 1}`),
+    ];
+    let released = 0;
+    for (const predecessorTraceId of predecessorTraceIds) {
+      const predecessor = [...this.turnTabs.values()].find((tab) => tab.traceId === predecessorTraceId);
+      if (!predecessor
+        || predecessor.helperPid !== helperPid
+        || predecessor.interactionMode !== "automatic"
+        || predecessor.status !== "error"
+        || predecessor.failedAt === undefined
+        || predecessor.sizeRejected !== true) continue;
+      this.removeTurnTab(predecessor, false);
+      released += 1;
+      this.logger.info("browser.failed_recovery_tab_released", {
+        tabId: predecessor.id,
+        traceId: predecessor.traceId,
+        retryTraceId: traceId,
+      });
+    }
+    return released;
+  }
+
   async endTurn(
     traceId,
     helperPid,
@@ -2637,6 +2675,7 @@ class BrowserHost {
     message,
     retain = false,
     connectorBound = false,
+    recovery = {},
   ) {
     const tab = [...this.turnTabs.values()].find((candidate) => candidate.traceId === traceId);
     if (!tab) {
@@ -2660,6 +2699,16 @@ class BrowserHost {
     }
     const authenticationRequired = tab.authenticationRequired === true;
     if (authenticationRequired && status === "completed") status = "failed";
+    // Cleanup belongs to the authenticated terminal transition, not composer acceptance.
+    if (status === "completed" && recovery.recoveryCompleted === true
+      && !cancelledByUser && !authenticationRequired && tab.status === "running"
+      && tab.interactionMode === "automatic" && !tab.view.webContents.isDestroyed()) {
+      try {
+        this.releaseFailedRecoveryTabs(traceId, helperPid);
+      } catch (error) {
+        this.logger.warn("browser.recovery_tab_cleanup_failed", { traceId, message: String(error) });
+      }
+    }
     const restoreCompactionLease = status === "compaction_not_sent"
       && tab.retainedCompactionLease === true && tab.status === "running"
       && tab.interactionMode === "automatic" && tab.bootstrapReady === true
@@ -2703,6 +2752,7 @@ class BrowserHost {
       // retained conversation: heartbeats and reuse reject it, and the runtime retires its tools.
       // Reclaim it before reusable conversations when slots are needed, or after the normal TTL.
       tab.failedAt = tab.lastHeartbeatAt = Date.now();
+      tab.sizeRejected = recovery.sizeRejected === true;
       tab.connectorBound = false;
       this.logger.info("browser.failed_tab_preserved", { tabId: tab.id, traceId });
       this.publishState?.(this.snapshot());
