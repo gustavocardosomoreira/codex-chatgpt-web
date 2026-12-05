@@ -71,6 +71,17 @@ test("release installers resolve checksummed native launcher assets", () => {
   assert.match(packager, /verifySignedMacArchive\(\)/);
   assert.match(packager, /codesign[\s\S]*--verify[\s\S]*--deep[\s\S]*--strict/);
   assert.match(packager, /validateRuntimeBundle/);
+  assert.match(packager, /const runtimePlatform = target === "--mac" \? "darwin" : target === "--win" \? "win32" : "linux";/);
+  assert.match(packager, /validateRuntimeBundle\(path\.join\(root, "build", "runtime"\), \{\s*version: launcherManifest\.version,\s*platform: runtimePlatform,\s*arch: process\.arch,\s*\}\);/);
+  assert.ok(
+    packager.indexOf('platform: runtimePlatform') < packager.indexOf("const result = spawnSync(executable"),
+    "the source runtime must be validated before electron-builder starts",
+  );
+  assert.match(packager, /function verifyWindowsPackage\(\)[\s\S]*?validateRuntimeBundle\(path\.join\(unpacked, "resources", "runtime"\)/);
+  assert.ok(
+    packager.indexOf("verifyWindowsPackage();") < packager.indexOf("fs.mkdirSync(artifactsDirectory"),
+    "Windows runtime validation must complete before the installer is copied into the artifacts directory",
+  );
   assert.doesNotMatch(packager, /electron-builder\.cmd/);
   assert.match(shellInstaller, /shell_quote\(\)/);
   assert.match(shellInstaller, /RUNNER_SOURCE/);

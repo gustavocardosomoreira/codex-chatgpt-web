@@ -39,16 +39,19 @@ const builderArgs = [
 if (target === "--mac" && !env.CSC_LINK && !env.CSC_NAME) {
   builderArgs.push("--config.mac.identity=-");
 }
+if (target === "--linux" && !["x64", "arm64"].includes(process.arch)) {
+  throw new Error(`Unsupported Linux AppImage architecture: ${process.arch}`);
+}
+
+const runtimePlatform = target === "--mac" ? "darwin" : target === "--win" ? "win32" : "linux";
+validateRuntimeBundle(path.join(root, "build", "runtime"), {
+  version: launcherManifest.version,
+  platform: runtimePlatform,
+  arch: process.arch,
+});
+
 if (target === "--linux") {
-  if (!["x64", "arm64"].includes(process.arch)) {
-    throw new Error(`Unsupported Linux AppImage architecture: ${process.arch}`);
-  }
   builderArgs.push(`--${process.arch}`);
-  validateRuntimeBundle(path.join(root, "build", "runtime"), {
-    version: launcherManifest.version,
-    platform: "linux",
-    arch: process.arch,
-  });
   if (process.arch === "arm64") {
     const toolsRoot = env.APPIMAGE_TOOLS_PATH;
     if (!toolsRoot || !path.isAbsolute(toolsRoot)) {
@@ -100,6 +103,15 @@ function verifySignedMacArchive() {
   }
 }
 
+function verifyWindowsPackage() {
+  const unpacked = path.join(staging, "win-unpacked");
+  validateRuntimeBundle(path.join(unpacked, "resources", "runtime"), {
+    version: launcherManifest.version,
+    platform: "win32",
+    arch: process.arch,
+  });
+}
+
 try {
   const result = spawnSync(executable, [
     ...builderArgs,
@@ -113,6 +125,7 @@ try {
   if (result.error) throw result.error;
   if (result.status !== 0) process.exit(result.status ?? 1);
   if (target === "--mac") verifySignedMacArchive();
+  if (target === "--win") verifyWindowsPackage();
 
   fs.mkdirSync(artifactsDirectory, { recursive: true });
   for (const entry of fs.readdirSync(artifactsDirectory, { withFileTypes: true })) {
