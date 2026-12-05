@@ -3344,6 +3344,22 @@ describe("ChatGPT outer-native harness v4", () => {
       expect(wrappedInventory.structuredContent).toMatchObject({
         total: 1, tools: [{ wire_name: "web__run", description: "web__run test tool" }],
       });
+      const reservedWebToken = await broker.register({
+        ...gatewayOnlyEnvironment,
+        tools: [
+          { name: "web.run", description: "Native web lookup", parameters: { type: "object" } },
+          { name: "run", namespace: "web", description: "Native web lookup", parameters: { type: "object" } },
+        ],
+      }, 60_000);
+      const reservedWebInventory = await call("codex_tool_inventory", { turn_token: reservedWebToken });
+      expect(reservedWebInventory.structuredContent).toMatchObject({ total: 0, tools: [] });
+      for (const wireName of ["web.run", "web__run"]) {
+        const reservedWebCall = await call("codex_tool_call", {
+          turn_token: reservedWebToken, wire_name: wireName, arguments: {},
+        });
+        expect(reservedWebCall.isError).toBe(true);
+        expect(JSON.stringify(reservedWebCall)).toContain(`Codex tool is not available in this turn: ${wireName}`);
+      }
       for (const format of [
         () => previousCatalog,
         (content: typeof previousCatalog) => [...content, ...content],

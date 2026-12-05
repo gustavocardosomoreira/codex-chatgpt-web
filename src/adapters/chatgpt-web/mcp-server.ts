@@ -129,11 +129,14 @@ function gatewayToolNameIsValid(name: string): boolean {
 }
 
 function safeVisibleTools(environment: ChatGptTurnEnvironment, contract: ChatGptMcpContract): CodexTool[] {
-  if (contract === "native") return environment.tools;
-  const bridgeNamespaces = new Set(environment.tools
+  // ChatGPT already supplies this reserved tool on its own surface.
+  const availableTools = environment.tools.filter(tool => !(tool.namespace === "web" && tool.name === "run")
+    && !(tool.namespace === undefined && tool.name === "web.run"));
+  if (contract === "native") return availableTools;
+  const bridgeNamespaces = new Set(availableTools
     .filter(tool => tool.namespace && BRIDGE_TOOL_NAMES.has(tool.name))
     .map(tool => tool.namespace!));
-  return environment.tools.filter(tool => (
+  return availableTools.filter(tool => (
     wireName(tool) !== CODEX_COMPACTION_CONTROL_WIRE_NAME
     && !BRIDGE_TOOL_NAMES.has(tool.name)
     // Zero Risk does not expose model-authored JavaScript. Automatic Full mode keeps the native

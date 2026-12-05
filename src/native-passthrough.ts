@@ -60,6 +60,52 @@ function isObject(value: unknown): value is JsonObject {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+function normalizeWebRunTools(tools: unknown): unknown {
+  if (!Array.isArray(tools)) return tools;
+  const normalizeDefinition = (tool: unknown, name: string): unknown => {
+    if (!isObject(tool) || tool.type !== "function" || tool.name !== name
+      || !isObject(tool.parameters) || !isObject(tool.parameters.properties)
+      || !Object.hasOwn(tool.parameters.properties, "literature_search_query")) return tool;
+    const properties = { ...tool.parameters.properties };
+    delete properties.literature_search_query;
+    const parameters: JsonObject = { ...tool.parameters, properties };
+    if (Array.isArray(tool.parameters.required) && tool.parameters.required.includes("literature_search_query")) {
+      parameters.required = tool.parameters.required.filter(property => property !== "literature_search_query");
+    }
+    return { ...tool, parameters };
+  };
+  const normalized = tools.map((tool: unknown) => {
+    if (isObject(tool) && tool.type === "namespace" && tool.name === "web" && Array.isArray(tool.tools)) {
+      const definitions: unknown[] = tool.tools;
+      const functions = definitions.map(definition => normalizeDefinition(definition, "run"));
+      return functions.some((definition, index) => definition !== definitions[index])
+        ? { ...tool, tools: functions }
+        : tool;
+    }
+    return normalizeDefinition(tool, "web.run");
+  });
+  return normalized.some((tool, index) => tool !== tools[index]) ? normalized : tools;
+}
+
+/** Older Codex histories can still declare the retired literature operation on native web.run. */
+function normalizeNativeWebToolSchemas(value: unknown): unknown {
+  if (!isObject(value)) return value;
+  const tools = normalizeWebRunTools(value.tools);
+  const input: unknown[] = Array.isArray(value.input) ? value.input : [];
+  const normalizedInput = input.map(item => {
+    if (!isObject(item) || item.type !== "additional_tools") return item;
+    const itemTools = normalizeWebRunTools(item.tools);
+    return itemTools === item.tools ? item : { ...item, tools: itemTools };
+  });
+  const inputChanged = normalizedInput.some((item, index) => item !== input[index]);
+  if (!inputChanged && tools === value.tools) return value;
+  return {
+    ...value,
+    ...(tools !== value.tools ? { tools } : {}),
+    ...(inputChanged ? { input: normalizedInput } : {}),
+  };
+}
+
 function nativeDiagnosticId(value: string | null): string | undefined {
   return value && /^[A-Za-z0-9._:-]{1,128}$/.test(value) ? value : undefined;
 }
@@ -243,9 +289,12 @@ export async function forwardNativeCodexRequest(
       compactionRequest ||= endpoint === "responses" && isObject(tail) && tail.type === "compaction_trigger";
     }
     const scrubbed = scrubBridgeArtifactsForNative(parsedBody);
-    if (scrubbed.changed) {
+    const normalized = endpoint === "responses" || endpoint === "responses/compact"
+      ? normalizeNativeWebToolSchemas(scrubbed.value)
+      : scrubbed.value;
+    if (scrubbed.changed || normalized !== scrubbed.value) {
       headers.delete("content-encoding");
-      body = JSON.stringify(scrubbed.value);
+      body = JSON.stringify(normalized);
     } else {
       body = originalBody;
     }

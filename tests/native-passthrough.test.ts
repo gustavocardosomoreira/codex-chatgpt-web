@@ -264,6 +264,32 @@ test("converts mixed Web history across native turns and both compaction protoco
   }
 });
 
+test.each(["responses", "responses/compact"] as const)("repairs only the obsolete web.run schema in native %s requests", async endpoint => {
+  const properties = { search_query: { type: "array" }, literature_search_query: { type: "array" } };
+  const webRun = { type: "function", name: "run", parameters: { type: "object", properties } };
+  const web = { type: "namespace", name: "web", tools: [webRun, { type: "function", name: "other" }] };
+  const other = { ...web, name: "other" };
+  const webFlat = { ...webRun, name: "web.run" };
+  const input = { type: "additional_tools", role: "developer", tools: [other, web] };
+  const message = { type: "message", id: "msg_preserved", role: "user", content: "Continue" };
+  const body = { model: "gpt-6.2-sol", previous_response_id: "resp_preserved", tools: [webFlat], input: [input, message] };
+  const request = new Request(`http://127.0.0.1:17841/v1/${endpoint}`, {
+    method: "POST",
+    headers: { authorization: "Bearer synthetic-test-token", "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const fixedRun = { ...webRun, parameters: { ...webRun.parameters, properties: { search_query: properties.search_query } } };
+  await forwardNativeCodexRequest(request, endpoint, async forwarded => {
+    expect(await forwarded.json()).toEqual({
+      ...body,
+      tools: [{ ...fixedRun, name: webFlat.name }],
+      input: [{ ...input, tools: [other, { ...web, tools: [fixedRun, web.tools[1]] }] }, message],
+    });
+    return new Response("{}", { status: 200 });
+  }, body);
+  expect(webRun.parameters.properties.literature_search_query).toEqual({ type: "array" });
+});
+
 test("keeps native encrypted reasoning requests byte-for-byte intact", async () => {
   const body = JSON.stringify({
     model: "gpt-5.6-sol",
