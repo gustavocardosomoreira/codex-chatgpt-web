@@ -21,15 +21,19 @@ function escapeRegExp(value: string): string {
  * extension (e.g. `codex-input-image-1(20261124-215438).png`). Match the exact filename or that
  * deduplicated variant without colliding with adjacent numbered attachments.
  */
-export function chatGptAttachmentNamePattern(fileName: string): RegExp {
+export function chatGptAttachmentNamePattern(fileName: string, mimeType?: string): RegExp {
   const dot = fileName.lastIndexOf(".");
   const stem = dot > 0 ? fileName.slice(0, dot) : fileName;
   const ext = dot > 0 ? fileName.slice(dot) : "";
-  return new RegExp(`^${escapeRegExp(stem)}(?:\\s*\\(\\d[\\d-]*\\))?${escapeRegExp(ext)}$`);
+  // #1034: ChatGPT can transcode an image before creating the upload or its preview.
+  const converted = (mimeType === "image/png" && ext.toLowerCase() === ".png")
+    || (mimeType === "image/jpeg" && /^\.jpe?g$/i.test(ext));
+  const extensionPattern = converted ? `(?:${escapeRegExp(ext)}|\\.webp)` : escapeRegExp(ext);
+  return new RegExp(`^${escapeRegExp(stem)}(?:\\s*\\(\\d[\\d-]*\\))?${extensionPattern}$`);
 }
 
 export function chatGptAttachmentPreview(form: Locator, file: { name: string; mimeType: string }): Locator {
-  const namePattern = chatGptAttachmentNamePattern(file.name);
+  const namePattern = chatGptAttachmentNamePattern(file.name, file.mimeType);
   let preview = form.getByRole("group", { name: namePattern }).and(form.locator(":not([inert]):not([inert] *)"))
     .or(form.locator('.composer-attachment-surface:is(button, [role="button"]):not([inert]):not([inert] *)')
       .and(form.getByRole("button", { name: namePattern })));

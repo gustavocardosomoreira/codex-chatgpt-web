@@ -4,16 +4,24 @@ import { chatGptAttachmentNamePattern } from "../../chatgpt-ui/composer";
 import { ChatGptWebAdapterError } from "./adapter-error";
 
 /** Observe only processing requests for files attached by this turn, on its owned frame. */
-export async function observeChatGptAttachmentUploads(page: Page, names: string[]) {
+export async function observeChatGptAttachmentUploads(
+  page: Page,
+  files: readonly { name: string; mimeType: string }[],
+) {
   const session = await page.context().newCDPSession(page);
   const origin = new URL(page.url()).origin;
   const { frameTree } = await session.send("Page.getFrameTree").catch(async error => {
     await session.detach().catch(() => {});
     throw error;
   });
-  const expected = names.map(name => ({ name, pattern: chatGptAttachmentNamePattern(name) }));
-  const matchExpectedName = (candidate: unknown): string | undefined =>
-    typeof candidate === "string" ? expected.find(entry => entry.pattern.test(candidate))?.name : undefined;
+  const expected = files.map(({ name, mimeType }) => ({ name, pattern: chatGptAttachmentNamePattern(name, mimeType) }));
+  const matchExpectedName = (candidate: unknown): string | undefined => {
+    if (typeof candidate !== "string") return undefined;
+    const exact = expected.find(entry => entry.name === candidate);
+    if (exact) return exact.name;
+    const matches = expected.filter(entry => entry.pattern.test(candidate));
+    return matches.length === 1 ? matches[0]!.name : undefined;
+  };
   const completed = new Set<string>();
   const creations = new Set<string>();
   const streams = new Map<string, { name: string; fileId?: string; decoder: StringDecoder; pending: string; buffered?: string[]; activation?: Promise<void> }>();

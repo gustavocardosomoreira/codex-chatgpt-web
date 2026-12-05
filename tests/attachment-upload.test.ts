@@ -124,7 +124,7 @@ for (const phase of ['creation','processing']) test.skipIf(!executable)(`an owne
 test.skipIf(!executable)('file creation alone cannot complete an upload and unrelated creation failures are ignored',async()=>{
  await fixture(async(browser,base)=>{
   const page=await browser.newPage();await page.goto(base);
-  const observer=await observeChatGptAttachmentUploads(page,['wanted.png']);
+  const observer=await observeChatGptAttachmentUploads(page,[{ name: "wanted.png", mimeType: "image/png" }]);
   try{
    let ready=false;void observer.wait().then(()=>{ready=true;},()=>{});
    await page.evaluate(async()=>{
@@ -169,7 +169,7 @@ test.skipIf(!executable)('processing completion is required and accepted before 
 
 test.skipIf(!executable)('HTTP 200 processing errors fail and unrelated uploads cannot complete this turn',async()=>{
  await fixture(async(browser,base)=>{
-  const page=await browser.newPage();await page.goto(base);const observer=await observeChatGptAttachmentUploads(page,['wanted.png']);
+  const page=await browser.newPage();await page.goto(base);const observer=await observeChatGptAttachmentUploads(page,[{ name: "wanted.png", mimeType: "image/png" }]);
   try{
    await page.evaluate(async()=>{await fetch('/backend-api/files/process_upload_stream',{method:'POST',body:JSON.stringify({file_name:'other.png'})});});
    let returned=false;void observer.wait().then(()=>{returned=true;},()=>{});await Bun.sleep(80);expect(returned).toBe(false);
@@ -181,7 +181,7 @@ test.skipIf(!executable)('HTTP 200 processing errors fail and unrelated uploads 
 
 test.skipIf(!executable)('unfinished processing is cancelled without leaking the browser observation',async()=>{
  await fixture(async(browser,base)=>{
-  const page=await browser.newPage();await page.goto(base);const observer=await observeChatGptAttachmentUploads(page,['wanted.png']);
+  const page=await browser.newPage();await page.goto(base);const observer=await observeChatGptAttachmentUploads(page,[{ name: "wanted.png", mimeType: "image/png" }]);
   const pending = observer.wait().then(() => "completed", (error: Error) => error.message);
   try{await expect(observer.wait(AbortSignal.timeout(80))).rejects.toThrow();}finally{await observer.dispose();}
   expect(await pending).toBe("Upload observation ended");
@@ -193,7 +193,7 @@ test.skipIf(!executable)('unfinished processing is cancelled without leaking the
 test.skipIf(!executable)('all owned files must complete, including a final event without a newline',async()=>{
  await fixture(async(browser,base)=>{
   const page=await browser.newPage();await page.goto(base);
-  const observer=await observeChatGptAttachmentUploads(page,['first.png','second.png']);
+  const observer=await observeChatGptAttachmentUploads(page,[{ name: "first.png", mimeType: "image/png" },{ name: "second.png", mimeType: "image/png" }]);
   try{
    let returned=false;void observer.wait().then(()=>{returned=true;},()=>{});
    await page.evaluate(async()=>{await fetch('/backend-api/files/process_upload_stream',{method:'POST',body:JSON.stringify({file_name:'first.png'})});});
@@ -207,7 +207,7 @@ test.skipIf(!executable)('all owned files must complete, including a final event
 test.skipIf(!executable)('file-ready without terminal completion fails when the response ends',async()=>{
  await fixture(async(browser,base)=>{
   const page=await browser.newPage();await page.goto(base);
-  const observer=await observeChatGptAttachmentUploads(page,['wanted.png']);
+  const observer=await observeChatGptAttachmentUploads(page,[{ name: "wanted.png", mimeType: "image/png" }]);
   try{
    await page.evaluate(async()=>{await fetch('/backend-api/files/process_upload_stream',{method:'POST',body:JSON.stringify({file_name:'wanted.png'})});});
    await expect(observer.wait(AbortSignal.timeout(3000))).rejects.toThrow('without a completion event');
@@ -215,7 +215,7 @@ test.skipIf(!executable)('file-ready without terminal completion fails when the 
  },()=>new Response(JSON.stringify({event:'file.processing.file_ready'})+'\n',{headers:{'content-type':'application/x-ndjson'}}));
 },10000);
 
-test.skipIf(!executable)("five renamed image previews confirm all uploads before a single Send (#1000)", async () => {
+test.skipIf(!executable).each(["png", "webp"])("five renamed %s image previews confirm uploads before a single Send", async extension => {
   const images = Array.from({ length: 5 }, (_, i) => ({
     ...prompt.images[0]!, ref: `codex-input-image-${i + 1}`,
   }));
@@ -225,11 +225,12 @@ test.skipIf(!executable)("five renamed image previews confirm all uploads before
   await fixture(async (browser, base) => {
     const page = await browser.newPage();
     await page.goto(base);
-    await page.locator("input").evaluate(input => {
+    await page.locator("input").evaluate((input, extension) => {
       input.addEventListener("change", () => {
         for (const file of (input as HTMLInputElement).files!) {
-          const name = file.name.replace(".png", "(20261124-215438).png");
+          const name = file.name.replace(".png", "(20261124-215438)." + extension);
           const tile = document.createElement("button");
+          tile.type = "button";
           tile.className = "composer-attachment-surface";
           tile.setAttribute("aria-label", name);
           tile.textContent = name;
@@ -237,14 +238,14 @@ test.skipIf(!executable)("five renamed image previews confirm all uploads before
           void fetch("/backend-api/files/process_upload_stream", { method: "POST", body: JSON.stringify({ file_name: name }) });
         }
       });
-    });
+    }, extension);
     const worker = Object.create(ChatGptBrowserWorker.prototype);
     const baseline = await worker.captureSubmissionBaseline(page, "Draft");
     await worker.attachFiles(page, { ...prompt, images }, AbortSignal.timeout(5_000));
     expect(submissions).toBe(0);
     expect(await worker.sendAttachedPrompt(page, baseline, undefined, AbortSignal.timeout(5_000), progress)).toBe("mcp_tool_call");
     expect(submissions).toBe(1);
-    expect(received.sort()).toEqual(images.map(image => image.ref + "(20261124-215438).png"));
+    expect(received.sort()).toEqual(images.map(image => image.ref + "(20261124-215438)." + extension));
   }, async request => {
     if (new URL(request.url).pathname === "/submit") {
       submissions++;
