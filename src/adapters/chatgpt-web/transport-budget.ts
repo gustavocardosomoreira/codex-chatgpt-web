@@ -10,11 +10,11 @@ import {
   type ChatGptWebModelFamily,
 } from "../../chatgpt-web-models";
 import { ChatGptWebAdapterError } from "./adapter-error";
-import type { ChatGptMessageLimits } from "./message-limit-recovery";
+import { chatGptMessageFitsLearnedLimits, type ResolveChatGptMessageLimits } from "./message-limit-recovery";
 import { measureChatGptWebTransport } from "./input-tokens";
 import {
   CHATGPT_WEB_LUNA_MODEL_ID, CHATGPT_WEB_MODEL_ID, chatGptWebStagingEfforts, resolveChatGptWebModelMode,
-  type ChatGptWebCapabilities, type ChatGptWebModelMode,
+  resolveChatGptWebStagingFamily, type ChatGptWebCapabilities, type ChatGptWebModelMode,
 } from "./model";
 import { isChatGptWebMultipartPartCount, type CompiledChatGptWebPrompt } from "./prompt";
 
@@ -107,7 +107,7 @@ export function assertChatGptWebMultipartInputWithinLimits(
       modelId,
       messageEffort,
       capabilities,
-      modelFamily,
+      label === "stage" ? resolveChatGptWebStagingFamily(modelFamily, effort, messageEffort) : modelFamily,
     );
     if (browserComposerCharLimit !== undefined && messageChars > browserComposerCharLimit) {
       throw new ChatGptWebAdapterError(
@@ -164,18 +164,28 @@ export function resolveChatGptWebMultipartStagingMode(
   maxStageMessageTokens: number,
   maxStageChars: number,
   modelFamily?: ChatGptWebModelFamily,
+  plan?: {
+    finalEffort: ChatGptWebModelMode["effort"];
+    stagingEffort?: ChatGptWebModelMode["effort"];
+    resolveMessageLimits?: ResolveChatGptMessageLimits;
+  },
 ): ChatGptWebModelMode {
   if (modelId !== CHATGPT_WEB_MODEL_ID && modelId !== CHATGPT_WEB_LUNA_MODEL_ID) {
     throw new Error(`ChatGPT Bigger Context staging mode is not defined for model: ${modelId}`);
   }
   for (const effort of chatGptWebStagingEfforts(modelId, capabilities, modelFamily)) {
+    if (plan?.stagingEffort && effort !== plan.stagingEffort) continue;
+    const stagingFamily = plan ? resolveChatGptWebStagingFamily(modelFamily, plan.finalEffort, effort) : modelFamily;
     const mode = resolveChatGptWebModelMode(modelId, effort, capabilities);
-    const limits = resolveChatGptWebTransportLimits(modelId, effort, capabilities, modelFamily);
+    const limits = resolveChatGptWebTransportLimits(modelId, effort, capabilities, stagingFamily);
     const messageTokenLimit = resolveChatGptWebStagingTokenBudget(modelId, effort, capabilities);
     const tokenFits = maxStageMessageTokens <= messageTokenLimit;
     const charsFit = limits.browserComposerCharLimit === undefined
       || maxStageChars <= limits.browserComposerCharLimit;
-    if (tokenFits && charsFit) return mode;
+    if (tokenFits && charsFit && chatGptMessageFitsLearnedLimits(
+      maxStageChars, maxStageMessageTokens,
+      plan?.resolveMessageLimits?.({ effort, modelFamily: stagingFamily }), true,
+    )) return mode;
   }
   throw new ChatGptWebAdapterError(
     `No ChatGPT effort available to this account can carry a Bigger Context stage with ${maxStageMessageTokens.toLocaleString("en-US")} estimated tokens and ${maxStageChars.toLocaleString("en-US")} characters.`,
@@ -187,13 +197,14 @@ export function resolveChatGptWebMultipartStagingMode(
 export function checkChatGptWebTransport(
   compiled: CompiledChatGptWebPrompt, modelId: string, mode: ChatGptWebModelMode,
   caps: ChatGptWebCapabilities, family?: ChatGptWebModelFamily, transactionId?: string,
-  messageLimits?: ChatGptMessageLimits,
+  resolveMessageLimits?: ResolveChatGptMessageLimits,
 ) {
   const transport = measureChatGptWebTransport(compiled, modelId, transactionId);
   const { estimatedInputTokens, finalMessageTokens, finalPrompt, maxMessageChars, maxStageMessageTokens, maxStageChars } = transport;
-  if (messageLimits
-    && (maxMessageChars > messageLimits.chars
-      || Math.max(maxStageMessageTokens, finalMessageTokens) > messageLimits.tokens)) {
+  if (!chatGptMessageFitsLearnedLimits(
+    finalPrompt.length, finalMessageTokens, resolveMessageLimits?.({ effort: mode.effort, modelFamily: family }),
+    compiled.multipart !== undefined,
+  )) {
     throw new ChatGptWebAdapterError("The complete request exceeds the learned per-message upload limits.", {
       status: 400,
       errorType: "invalid_request_error",
@@ -203,9 +214,11 @@ export function checkChatGptWebTransport(
   }
   if (!compiled.multipart) {
     assertChatGptWebInputWithinLimits(estimatedInputTokens, finalMessageTokens, modelId, mode.effort, caps, maxMessageChars, family);
-    return { ...transport, stagingMode: mode };
+    return { ...transport, stagingMode: mode, stagingFamily: family };
   }
-  const stagingMode = resolveChatGptWebMultipartStagingMode(modelId, caps, maxStageMessageTokens, maxStageChars, family);
+  const stagingMode = resolveChatGptWebMultipartStagingMode(modelId, caps, maxStageMessageTokens, maxStageChars, family, {
+    finalEffort: mode.effort, stagingEffort: compiled.multipart.stagingEffort, resolveMessageLimits,
+  });
   assertChatGptWebMultipartInputWithinLimits(
     estimatedInputTokens, Math.max(maxStageMessageTokens, finalMessageTokens), modelId, mode.effort, caps,
     maxMessageChars, compiled.multipart.parts.length, {
@@ -213,5 +226,5 @@ export function checkChatGptWebTransport(
       finalMessageTokens, finalMessageChars: finalPrompt.length, finalImageTokens: transport.imageTokens,
     }, family,
   );
-  return { ...transport, stagingMode };
+  return { ...transport, stagingMode, stagingFamily: resolveChatGptWebStagingFamily(family, mode.effort, stagingMode.effort) };
 }

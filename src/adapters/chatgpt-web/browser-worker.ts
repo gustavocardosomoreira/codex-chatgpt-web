@@ -8,7 +8,14 @@ import { BrowserDiagnosticHistory } from "./browser-diagnostic-history";
 import { ChatGptStreamDiagnostics } from "./stream-diagnostics";
 import { readChatGptUserMessage } from "./browser-user-message";
 import { validateSkillFiles } from "./skill-attachments";
-import { detectChatGptLimitsPlan, readChatGptUsageAccount, readChatGptUsageModel, supportsChatGptUsageTracking, type ChatGptUsageModel } from "./limits";
+import {
+  detectChatGptLimitsPlan,
+  readChatGptUsageAccount,
+  readChatGptUsageModel,
+  supportsChatGptUsageTracking,
+  type ChatGptMessageLimitAccount,
+  type ChatGptUsageModel,
+} from "./limits";
 import { chromium, type Browser, type BrowserContext, type JSHandle, type Locator, type Page, type Request, type Response } from "playwright-core";
 import {
   atomicWriteFile,
@@ -35,6 +42,7 @@ import {
   resolveChatGptWebModelMode,
   type ChatGptWebCapabilities,
   type ChatGptWebModelMode,
+  type ChatGptWebSendMode,
 } from "./model";
 import {
   CHATGPT_MAX_INPUT_IMAGES,
@@ -866,6 +874,52 @@ export async function connectAfterClosingBrowserConnection<T>(
   return connect();
 }
 
+/** Owns the current launcher transport, including replacements of the leased page. */
+class LauncherTurnConnection {
+  private browser?: Browser;
+  private opening?: Promise<unknown>;
+  private closing?: Promise<void>;
+  private finished = false;
+
+  async connect<T extends { browser: Browser }>(open: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (this.finished || signal?.aborted) {
+      throw new DOMException("ChatGPT browser page acquisition aborted", "AbortError");
+    }
+    if (this.browser || this.opening) throw new Error("Launcher turn already owns a browser connection");
+    const opening = open().then(connection => {
+      this.browser = connection.browser;
+      if (this.finished || signal?.aborted) {
+        throw new DOMException("ChatGPT browser page acquisition aborted", "AbortError");
+      }
+      return connection;
+    });
+    this.opening = opening;
+    try { return await opening; }
+    finally { this.opening = undefined; }
+  }
+
+  async close(): Promise<void> {
+    const browser = this.browser;
+    if (!browser) return;
+    // A stage timeout can reach final cleanup while a rebind is disconnecting.
+    this.closing ??= Promise.resolve().then(() => browser.close()).then(() => {
+      this.browser = undefined;
+    }).finally(() => { this.closing = undefined; });
+    await this.closing;
+  }
+
+  async finish(traceId: string): Promise<void> {
+    this.finished = true;
+    // A timed-out stage may still be acquiring its replacement transport.
+    await this.opening?.catch(() => {});
+    await this.close().catch(error => {
+      console.error(
+        `[chatgpt-web] failed to release launcher browser connection for ${traceId}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    });
+  }
+}
+
 export const CHATGPT_MIN_OPERATIONAL_VIEWPORT = Object.freeze({ width: 320, height: 240 });
 
 async function waitForOperationalChatGptViewport(page: Page, signal?: AbortSignal): Promise<void> {
@@ -924,9 +978,13 @@ export interface BrowserTurn {
   retainConversation?: boolean;
   requireRetainedConversation?: boolean;
   conversationKey?: string;
+  /** Resolve the authenticated account's hashed plan scope before compiling learned limits. */
+  resolveMessageLimitScope?: boolean;
   /** A confirmed size rejection forced this turn to restart in a fresh conversation. */
   recoveryRetry?: true;
-  onPreparedSelected?: (reused: boolean, transactionId?: string) => void | Promise<void>;
+  onPreparedSelected?: (
+    reused: boolean, transactionId?: string, account?: ChatGptMessageLimitAccount,
+  ) => void | Promise<void>;
   abortSignal?: AbortSignal;
   onHeartbeat?: () => void;
   /** Positive generation evidence, distinct from an idle helper heartbeat. */
@@ -4739,14 +4797,42 @@ export class ChatGptBrowserWorker {
     return redactChatGptUiDiagnostic(JSON.stringify({ response: responseState, overlays }));
   }
 
+  private async messageLimitAccount(
+    page: Page, fresh: boolean, signal?: AbortSignal,
+  ): Promise<ChatGptMessageLimitAccount | undefined> {
+    try {
+      if (fresh && new URL(page.url()).origin !== "https://chatgpt.com") {
+        await withBrowserTurnAbort(page.goto("https://chatgpt.com/", {
+          waitUntil: "domcontentloaded", timeout: browserStageTimeouts.newChatPreparation,
+        }), signal);
+      }
+      const account = await readChatGptUsageAccount(page);
+      return { accountKey: account.accountKey, planType: account.planType, personal: account.personal };
+    } catch (error) {
+      if (signal?.aborted) throw new DOMException("ChatGPT web turn aborted", "AbortError");
+      return undefined;
+    }
+  }
+
   private async runExclusive(turn: BrowserTurn): Promise<string> {
     if (turn.abortSignal?.aborted) throw new DOMException("ChatGPT web turn aborted", "AbortError");
-    if (this.config.browserHost !== "launcher") return this.runBrowserTurn(turn);
+    if (this.config.browserHost !== "launcher") {
+      if (!turn.resolveMessageLimitScope) return this.runBrowserTurn(turn);
+      const page = await this.pageForNewTurn();
+      try {
+        const transactionId = `ctx_${randomUUID().replaceAll("-", "")}`;
+        const account = await this.messageLimitAccount(page, true, turn.abortSignal);
+        await turn.onPreparedSelected?.(false, transactionId, account);
+        return await this.runBrowserTurn(turn, undefined, page, false, false, transactionId);
+      } finally {
+        await page.close().catch(() => {});
+      }
+    }
 
     const transactionId = `ctx_${randomUUID().replaceAll("-", "")}`;
     const alwaysFresh = !turn.conversationKey && !turn.requireRetainedConversation;
     // A fresh helper prompt can be compiled before the launcher allocates an about:blank tab.
-    if (alwaysFresh) {
+    if (alwaysFresh && !turn.resolveMessageLimitScope) {
       await turn.onPreparedSelected?.(false, transactionId);
       if (turn.abortSignal?.aborted) throw new DOMException("ChatGPT web turn aborted", "AbortError");
     }
@@ -4784,6 +4870,8 @@ export class ChatGptBrowserWorker {
     let activityFinished = false;
     let lastHeartbeatFailureAt = 0;
     let activityStage: "preparing" | "sending" | "chatgpt" = "preparing";
+    const messageLimitConnection = turn.resolveMessageLimitScope ? new LauncherTurnConnection() : undefined;
+    let messageLimitPage: Page | undefined;
     const sendHeartbeat = () => {
       if (activityFinished) return;
       if (heartbeatInFlight) { heartbeatPending = true; return; }
@@ -4814,10 +4902,20 @@ export class ChatGptBrowserWorker {
       if (reused && !turn.prepareResume) {
         throw new Error("Launcher reused a ChatGPT conversation without a continuation prompt");
       }
-      if (!alwaysFresh) await turn.onPreparedSelected?.(reused, transactionId);
       heartbeatTimer = setInterval(sendHeartbeat, LAUNCHER_TURN_HEARTBEAT_INTERVAL_MS);
       heartbeatTimer.unref?.();
       sendHeartbeat();
+      if (messageLimitConnection) {
+        const connection = await messageLimitConnection.connect(() => connectLauncherBrowserHost(
+          this.config.browserHostDescriptorPath!, browserStageTimeouts.browserPage, surfaceId, turn.abortSignal,
+        ), turn.abortSignal);
+        messageLimitPage = connection.page;
+        const account = await this.messageLimitAccount(messageLimitPage, !reused, turn.abortSignal);
+        await waitForOperationalChatGptViewport(messageLimitPage, turn.abortSignal);
+        await turn.onPreparedSelected?.(reused, transactionId, account);
+      } else if (!alwaysFresh) {
+        await turn.onPreparedSelected?.(reused, transactionId);
+      }
       return await this.runBrowserTurn({
         ...turn,
         onSendActivated: async () => {
@@ -4830,9 +4928,9 @@ export class ChatGptBrowserWorker {
           sendHeartbeat();
           await turn.onSubmitted?.();
         },
-      }, surfaceId, undefined, reused, lease.trackUsage === true, transactionId, () => {
+      }, surfaceId, messageLimitPage, reused, lease.trackUsage === true, transactionId, () => {
         retainedModelCheckFailed = true;
-      });
+      }, messageLimitConnection);
     } catch (error) {
       originalError = error;
       terminal = error instanceof ChatGptCompactionHandoffAccepted
@@ -4851,6 +4949,7 @@ export class ChatGptBrowserWorker {
     } finally {
       activityFinished = true;
       if (heartbeatTimer) clearInterval(heartbeatTimer);
+      await messageLimitConnection?.finish(turn.traceId);
       try {
         const release = await notifyLauncherTurn(this.config.browserHostDescriptorPath!, {
           phase: "end",
@@ -4900,6 +4999,7 @@ export class ChatGptBrowserWorker {
     trackUsage = false,
     transactionId = `ctx_${randomUUID().replaceAll("-", "")}`,
     onRetainedModelCheckFailed?: () => void,
+    messageLimitConnection?: LauncherTurnConnection,
   ): Promise<string> {
     if (turn.abortSignal?.aborted) throw new DOMException("ChatGPT web turn aborted", "AbortError");
     if ((turn.externalProgress !== undefined) !== (turn.completionFence !== undefined)) {
@@ -4923,7 +5023,7 @@ export class ChatGptBrowserWorker {
       this.config.browserDiagnosticsPath ?? join(getConfigDir(), "diagnostics", "browser-turns"),
       this.config.appName,
     );
-    let turnConnection: Browser | undefined;
+    const turnConnection = messageLimitConnection ?? new LauncherTurnConnection();
     let managedPage: Page | undefined;
     let diagnosticPage: Page | undefined;
     let diagnosticCompleted = false;
@@ -4931,7 +5031,7 @@ export class ChatGptBrowserWorker {
     const originalAbortSignal = turn.abortSignal;
     const rejectionAbort = new AbortController();
     const submissionRejection = new ChatGptSubmissionRejectionObserver(error => rejectionAbort.abort(error));
-    let submittedMessageSize: { chars: number; tokens: number } | undefined;
+    let submittedMessage: { size: { chars: number; tokens: number }; scope: ChatGptWebSendMode } | undefined;
     const streamDiagnostics = new ChatGptStreamDiagnostics(state => {
       console.info(`[chatgpt-web] stream_lifecycle ${JSON.stringify({ traceId: turn.traceId, ...state })}`);
     }, () => rejectionAbort.abort(new ChatGptWebAdapterError(
@@ -4964,14 +5064,8 @@ export class ChatGptBrowserWorker {
       assertChatGptPromptAttachments(prepared);
       const {
         stages: multipartStages, finalPrompt, estimatedInputTokens, finalMessageTokens,
-        maxMessageChars, stageMessageTokens, maxStageMessageTokens, maxStageChars, stagingMode,
+        maxMessageChars, stageMessageTokens, maxStageMessageTokens, maxStageChars, stagingMode, stagingFamily,
       } = checkChatGptWebTransport(prepared, turn.modelId, requestedMode, browserCapabilities, turn.modelFamily, transactionId);
-      // Pro's inert context uploads have always used 5.6 Sol. Pin that existing
-      // transport explicitly now that Latest/GPT-6 uses 6 Sol at lower efforts.
-      // The final answer still selects and verifies the requested Pro family.
-      const stagingFamily = multipartStages && turn.modelFamily === "6"
-        && requestedMode.effort === "max" && stagingMode.effort !== "max"
-        ? "5.6" : turn.modelFamily;
       const deadline = this.config.turnTimeoutMs === undefined
         ? undefined
         : Date.now() + this.config.turnTimeoutMs;
@@ -4985,17 +5079,12 @@ export class ChatGptBrowserWorker {
           }
           return managed;
         }
-        const connection = await connectLauncherBrowserHost(
+        const connection = await turnConnection.connect(() => connectLauncherBrowserHost(
           this.config.browserHostDescriptorPath!,
           browserStageTimeouts.browserPage,
           launcherSurfaceId,
           abortSignal,
-        );
-        if (abortSignal.aborted) {
-          await connection.browser.close().catch(() => {});
-          throw new DOMException("ChatGPT browser page acquisition aborted", "AbortError");
-        }
-        turnConnection = connection.browser;
+        ), abortSignal);
         await waitForOperationalChatGptViewport(connection.page, abortSignal);
         return connection.page;
       });
@@ -5012,15 +5101,13 @@ export class ChatGptBrowserWorker {
           `[chatgpt-web] browser turn ${turn.traceId} is rebinding its existing launcher page after a stalled DOM probe:`
           + ` ${redactChatGptUiDiagnostic(cause.message)}`,
         );
-        const previousConnection = turnConnection;
         // The observation timeout races the Playwright operation but cannot cancel the underlying
         // page.evaluate by itself. A failed disconnect is terminal: opening a replacement while
         // the stale probe still owns its transport would recreate the contention this rebind is
         // meant to remove.
         const connection = await connectAfterClosingBrowserConnection(
-          previousConnection,
+          turnConnection,
           () => {
-            turnConnection = undefined;
             return this.runStage(
               turn.traceId,
               `response_page_rebind_${attempt}`,
@@ -5031,21 +5118,21 @@ export class ChatGptBrowserWorker {
                   : turn.abortSignal
                     ? AbortSignal.any([stageSignal, turn.abortSignal])
                     : stageSignal;
+                signal.throwIfAborted();
                 await notifyLauncherTurn(this.config.browserHostDescriptorPath!, {
                   phase: "heartbeat",
                   traceId: turn.traceId,
                   helperPid: process.pid,
                   refreshViewport: true,
                 });
-                const rebound = await connectLauncherBrowserHost(
+                // Own the connection before validating its page: viewport failure still needs
+                // the outer diagnostic capture and finally block to release this exact transport.
+                const rebound = await turnConnection.connect(() => connectLauncherBrowserHost(
                   this.config.browserHostDescriptorPath!,
                   browserStageTimeouts.browserPage,
                   launcherSurfaceId,
                   signal,
-                );
-                // Own the connection before validating its page: viewport failure still needs
-                // the outer diagnostic capture and finally block to release this exact transport.
-                turnConnection = rebound.browser;
+                ), signal);
                 diagnosticPage = rebound.page;
                 await waitForOperationalChatGptViewport(rebound.page, signal);
                 return rebound;
@@ -5053,7 +5140,6 @@ export class ChatGptBrowserWorker {
             );
           },
         );
-        turnConnection = connection.browser;
         page = connection.page;
         diagnosticPage = page;
         await streamDiagnostics.attach(page);
@@ -5240,7 +5326,10 @@ export class ChatGptBrowserWorker {
               undefined,
               { onSubmitted: recordStageUsage, checkFailure: generation.checkFailure, onSendActivated: async () => {
                 await this.assertSelectedEffort(page, mode);
-                submittedMessageSize = { chars: stage.text.length, tokens: stageMessageTokens[index]! };
+                submittedMessage = {
+                  size: { chars: stage.text.length, tokens: stageMessageTokens[index]! },
+                  scope: { effort: mode.effort, modelFamily: mode.modelFamily },
+                };
                 submissionRejection.begin(page);
                 streamDiagnostics.begin();
                 await submissionRejection.captureAlertBaseline();
@@ -5311,7 +5400,8 @@ export class ChatGptBrowserWorker {
         }
         // The first saved message changes / to /c/<id>. Re-prove the selection on
         // that conversation even when staging and final effort are identical.
-        if (mode.effort !== requestedMode.effort || (mode.selection && mode.selection.url !== page.url())) {
+        if (mode.effort !== requestedMode.effort || mode.modelFamily !== turn.modelFamily
+          || (mode.selection && mode.selection.url !== page.url())) {
           mode = await this.runStage(
             turn.traceId,
             "final_part_effort_selection",
@@ -5421,7 +5511,10 @@ export class ChatGptBrowserWorker {
               estimatedMessageTokens: finalMessageTokens,
               estimatedInputTokens, proAvailable: browserCapabilities.proAvailable,
             })}`);
-            submittedMessageSize = { chars: finalPrompt.length, tokens: finalMessageTokens };
+            submittedMessage = {
+              size: { chars: finalPrompt.length, tokens: finalMessageTokens },
+              scope: { effort: mode.effort, modelFamily: mode.modelFamily },
+            };
             submissionRejection.begin(page);
             streamDiagnostics.begin();
             await submissionRejection.captureAlertBaseline();
@@ -5787,8 +5880,9 @@ export class ChatGptBrowserWorker {
         `[chatgpt-web] browser turn ${turn.traceId} failed:`
         + ` ${redactChatGptUiDiagnostic(error instanceof Error ? error.message : String(error))}`,
       );
-      if (error instanceof ChatGptWebAdapterError && error.inputRejected && submittedMessageSize) {
-        error.rejectedMessageSize ??= submittedMessageSize;
+      if (error instanceof ChatGptWebAdapterError && error.inputRejected && submittedMessage) {
+        error.rejectedMessageSize ??= submittedMessage.size;
+        error.rejectedMessageScope ??= submittedMessage.scope;
       }
       if (diagnosticPage && !diagnosticPage.isClosed()) {
         await diagnostics.capture(diagnosticPage, "turn-failed", error);
@@ -5800,13 +5894,8 @@ export class ChatGptBrowserWorker {
       await streamDiagnostics.dispose();
       await Promise.all(usageWrites);
       prepared.release();
-      if (turnConnection) {
-        await turnConnection.close().catch(error => {
-          console.error(
-            `[chatgpt-web] failed to release launcher browser connection for ${turn.traceId}: ${error instanceof Error ? error.message : String(error)}`,
-          );
-        });
-      } else if (managedPage && !managedPage.isClosed()) {
+      if (!messageLimitConnection) await turnConnection.finish(turn.traceId);
+      if (managedPage && !managedPage.isClosed()) {
         await managedPage.close().catch(error => {
           console.error(
             `[chatgpt-web] failed to close managed browser tab for ${turn.traceId}: ${error instanceof Error ? error.message : String(error)}`,

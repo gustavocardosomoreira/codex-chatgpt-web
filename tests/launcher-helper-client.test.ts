@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ChatGptCompactionHandoffAccepted, ChatGptWebAdapterError } from "../src/adapters/chatgpt-web/adapter-error";
 import { LauncherBrowserHelperClient } from "../src/adapters/chatgpt-web/launcher-helper-client";
-import { runWithMessageLimitRecovery, type ChatGptMessageLimits } from "../src/adapters/chatgpt-web/message-limit-recovery";
+import { ChatGptMessageLimitSession, runWithMessageLimitRecovery } from "../src/adapters/chatgpt-web/message-limit-recovery";
 import { compileBiggerContextPrompt } from "../src/adapters/chatgpt-web/usage";
 import { parseRequest } from "../src/responses/parser";
 import type { BrowserTurn, ResolvedBrowserConfig } from "../src/adapters/chatgpt-web/browser-worker";
@@ -41,30 +41,36 @@ test.each([false, true])("size recovery crosses real IPC, including a second rej
           status: 400, errorType: "invalid_request_error", code: "context_length_exceeded",
           retryable: false, inputRejected: true,
           rejectedMessageSize: ${JSON.stringify(large ? { chars: 257249, tokens: 70837 } : { chars: 208008, tokens: 56746 })},
+          rejectedMessageScope: { effort: ${JSON.stringify(large ? "low" : "high")}, modelFamily: "5.6" },
         });
       }
       if (${large} && attempts === 2) {
-        if (prepared.multipart?.parts.length !== 6) throw new Error("Expected first retry in six parts");
+        if (!prepared.multipart) throw new Error("Expected multipart retry after the scoped stage rejection");
         await turn.onSubmitted();
         throw new ChatGptWebAdapterError("Observed final-part HTTP 413", {
           status: 400, errorType: "invalid_request_error", code: "context_length_exceeded",
           retryable: false, inputRejected: true,
           rejectedMessageSize: { chars: 123691, tokens: 36757 },
+          rejectedMessageScope: { effort: "high", modelFamily: "5.6" },
         });
       }
       if (attempts !== ${large ? 3 : 2} || !turn.traceId.endsWith(${JSON.stringify(large ? "_size2" : "_size1")})) throw new Error("Unexpected retry");
       if (turn.conversationKey || turn.retainConversation || turn.prepareResume) throw new Error("Retry reused rejected conversation");
       if (!prepared.multipart) throw new Error("Retry failed to switch to multipart");
-      if (${large} && prepared.multipart.parts.length <= 6) throw new Error("Recovery remained limited to six uploads");
+      if (${large} && prepared.multipart.parts.length <= 2) throw new Error("Recovery did not repartition after the final-mode rejection");
       const transactionId = "ctx_0123456789abcdef0123456789abcdef";
       for (let index = 0; index < prepared.multipart.parts.length; index++) {
         const text = index === prepared.multipart.parts.length - 1
           ? formatChatGptWebMultipartCommit(prepared.multipart, transactionId)
           : formatChatGptWebMultipartStage(prepared.multipart.parts[index], transactionId, index + 1, prepared.multipart.parts.length).text;
-        if (text.length > ${large ? 80399 : 135205}) throw new Error("Retry exceeded learned character limit");
+        const characterLimit = ${large
+          ? "index === prepared.multipart.parts.length - 1 ? 80399 : 167211"
+          : "index === prepared.multipart.parts.length - 1 ? 135205 : 500000"};
+        if (prepared.multipart && text.length > characterLimit) throw new Error("Retry exceeded the learned cap for this physical mode");
       }
       const transport = measureChatGptWebTransport(prepared, turn.modelId);
-      if (Math.max(transport.finalMessageTokens, transport.maxStageMessageTokens) > ${large ? 23892 : 36884}) throw new Error("Retry exceeded learned token limit");
+      if (prepared.multipart && (transport.finalMessageTokens > ${large ? 23892 : 36884}
+        || transport.maxStageMessageTokens > ${large ? 46044 : 30000})) throw new Error("Retry exceeded the learned cap for this physical mode");
       if (${large}) {
         const fragments = new Map();
         const records = [];
@@ -120,7 +126,7 @@ test.each([false, true])("size recovery crosses real IPC, including a second rej
       : [{ type: "message", role: "user", content: "PRESERVE_ALL_DATA " + "padding ".repeat(24_000) }],
   });
   parsed._chatgptModelFamily = "5.6";
-  let messageLimits: ChatGptMessageLimits | undefined;
+  const session = new ChatGptMessageLimitSession(parsed.modelId);
   const deltas: string[] = [];
   const preparedParts: number[] = [];
   try {
@@ -129,15 +135,25 @@ test.each([false, true])("size recovery crosses real IPC, including a second rej
       conversationKey: "a".repeat(64), retainConversation: true,
       prepareResume: async () => ({ text: "suffix", images: [], release() {} }),
       prepare: async () => {
-        const compiled = compileBiggerContextPrompt(parsed, capabilities, undefined, { messageLimits });
+        const compiled = compileBiggerContextPrompt(parsed, capabilities, undefined, {
+          resolveMessageLimits: mode => session.resolve(mode),
+        });
         preparedParts.push(compiled.multipart?.parts.length ?? 1);
         return { ...compiled, release() {} };
       },
       onTextDelta: text => { deltas.push(text); },
-    }, turn => client.run(turn), limits => { messageLimits = limits; });
+    }, turn => client.run(turn), session);
     expect(result).toBe("Recovered through IPC");
-    expect(messageLimits).toEqual(large ? { chars: 80399, tokens: 23892 } : { chars: 135205, tokens: 36884 });
-    if (large) expect(preparedParts).toEqual([2, 6, 8]);
+    expect(session.resolve({ effort: "high", modelFamily: "5.6" })).toEqual(large
+      ? { chars: 80399, tokens: 23892, probeInline: true }
+      : { chars: 135205, tokens: 36884 });
+    if (large) expect(session.resolve({ effort: "low", modelFamily: "5.6" }))
+      .toEqual({ chars: 167_211, tokens: 46_044, probeInline: true });
+    if (large) {
+      expect(preparedParts[0]).toBe(2);
+      expect(preparedParts[1]).toBeGreaterThanOrEqual(2);
+      expect(preparedParts[2]).toBeGreaterThan(preparedParts[1]!);
+    }
     expect(deltas).toEqual(["Recovered through IPC"]);
     const retryTraceId = `abcdef654321_size${large ? 2 : 1}`;
     expect(lifecycle.map(event => event.phase)).toEqual([

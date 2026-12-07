@@ -12,7 +12,10 @@ import {
   type CompileChatGptWebPromptOptions,
 } from "./prompt";
 import { extractChatGptTurnIdentity } from "./environment";
-import { CHATGPT_WEB_LUNA_MODEL_ID, resolveChatGptWebModelMode, type ChatGptWebCapabilities } from "./model";
+import {
+  CHATGPT_WEB_LUNA_MODEL_ID, chatGptWebStagingEfforts, resolveChatGptWebModelMode, resolveChatGptWebStagingFamily,
+  type ChatGptWebCapabilities,
+} from "./model";
 import type { BrokerToolRequest } from "./turn-broker";
 
 // The real capability has the same length. Keeping it out of usage accounting would make
@@ -65,8 +68,13 @@ export function compileBiggerContextPrompt(
   if (!supportsChatGptWebBiggerContext(parsed.modelId, mode.effort, parsed._chatgptModelFamily)) {
     return compileChatGptWebPrompt(parsed, capabilities, turnToken, options);
   }
+  const family = parsed._chatgptModelFamily;
+  const resolveLimits = options.resolveMessageLimits;
+  const hasLearnedLimits = resolveLimits && (resolveLimits({ effort: mode.effort, modelFamily: family })
+    || chatGptWebStagingEfforts(parsed.modelId, capabilities, family).some(effort =>
+      resolveLimits({ effort, modelFamily: resolveChatGptWebStagingFamily(family, mode.effort, effort) })));
   const partCounts = [undefined, 2, CHATGPT_BIGGER_CONTEXT_PARTS,
-    ...(options.messageLimits ? CHATGPT_RECOVERY_MULTIPART_PART_COUNTS : []),
+    ...(hasLearnedLimits ? CHATGPT_RECOVERY_MULTIPART_PART_COUNTS : []),
   ] as const;
   let twoPartProUpload: CompiledChatGptWebPrompt | undefined;
   for (const parts of partCounts) {
@@ -82,11 +90,12 @@ export function compileBiggerContextPrompt(
       });
       // Usage describes canonical history even when the retained chat only sends its latest tool
       // results. A submission must pass preflight for every size, including the largest.
-      if (!largest || purpose === "submit" || twoPartProUpload) {
+      if (!largest || purpose === "submit" || twoPartProUpload || hasLearnedLimits) {
         const { stagingMode } = checkChatGptWebTransport(
           compiled, parsed.modelId, mode, capabilities, parsed._chatgptModelFamily, options.multipartTransactionId,
-          options.messageLimits,
+          resolveLimits,
         );
+        if (compiled.multipart && hasLearnedLimits) compiled.multipart.stagingEffort = stagingMode.effort;
         // #1020: prefer smaller uploads when compaction would otherwise stage at Pro.
         // Keep the verified two-part plan if six parts cannot carry every record at a lower effort.
         if (parsed._compactionRequest && parts === 2 && stagingMode.effort === "max") {

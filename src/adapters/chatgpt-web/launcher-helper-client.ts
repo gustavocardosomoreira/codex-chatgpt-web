@@ -6,6 +6,8 @@ import { notifyLauncherTurn, readLauncherBrowserHostDescriptor } from "../../lau
 import { ChatGptCompactionHandoffAccepted, ChatGptWebAdapterError } from "./adapter-error";
 import { assertMultipartTransactionId, type CompiledChatGptWebPrompt } from "./prompt";
 import type { BrowserTurn, ResolvedBrowserConfig } from "./browser-worker";
+import type { ChatGptMessageLimitAccount } from "./limits";
+import { isChatGptWebEffort, type ChatGptWebSendMode } from "./model";
 import {
   parseChatGptLunaCheckpoint,
   type ChatGptLunaCheckpoint,
@@ -30,7 +32,14 @@ type HelperMessage =
   | { type: "event"; id: string; event: "multipart_stage_acknowledged"; stageIndex: number }
   | { type: "event"; id: string; event: "completion_fence_begin"; requestId: number }
   | { type: "event"; id: string; event: "completion_fence_commit"; requestId: number; revision: number }
-  | { type: "event"; id: string; event: "prepared_selected"; reused: boolean; transactionId?: string }
+  | {
+      type: "event";
+      id: string;
+      event: "prepared_selected";
+      reused: boolean;
+      transactionId?: string;
+      account?: ChatGptMessageLimitAccount;
+    }
   | { type: "event"; id: string; event: "luna_checkpoint"; checkpoint: ChatGptLunaCheckpoint; answerHash: string }
   | { type: "result"; id: string; text: string }
   | {
@@ -45,6 +54,7 @@ type HelperMessage =
       inputRejected?: boolean;
       retainedConversationPreserved?: boolean;
       rejectedMessageSize?: { chars: number; tokens: number };
+      rejectedMessageScope?: ChatGptWebSendMode;
     };
 
 function parseHelperMessage(line: string): HelperMessage {
@@ -117,7 +127,27 @@ function parseHelperMessage(line: string): HelperMessage {
       }
       const transactionId = message.transactionId;
       if (transactionId !== undefined) assertMultipartTransactionId(transactionId);
-      return { type: "event", id: message.id, event, reused: message.reused, transactionId };
+      let account: ChatGptMessageLimitAccount | undefined;
+      if (message.account !== undefined) {
+        const value = message.account;
+        if (!value || typeof value !== "object" || Array.isArray(value)) {
+          throw new Error("Launcher browser helper message-limit account scope is invalid");
+        }
+        const fields = value as Record<string, unknown>;
+        if (Object.keys(fields).some(key => !["accountKey", "planType", "personal"].includes(key))
+          || typeof fields.accountKey !== "string" || !/^[a-f0-9]{64}$/.test(fields.accountKey)
+          || typeof fields.planType !== "string" || !fields.planType || fields.planType.length > 256
+          || typeof fields.personal !== "boolean") {
+          throw new Error("Launcher browser helper message-limit account scope is invalid");
+        }
+        account = {
+          accountKey: fields.accountKey,
+          planType: fields.planType,
+          personal: fields.personal,
+        };
+      }
+      return { type: "event", id: message.id, event, reused: message.reused, transactionId,
+        ...(account ? { account } : {}) };
     }
     if (!["heartbeat", "generation_progress", "send_activated", "submitted", "reasoning", "commentary", "text"].includes(String(event))) {
       throw new Error("Launcher browser helper emitted an unknown event");
@@ -155,6 +185,19 @@ function parseHelperMessage(line: string): HelperMessage {
     const size = message.rejectedMessageSize;
     const rejectedMessageSize = size && typeof size === "object" && !Array.isArray(size)
       ? size as Record<string, unknown> : undefined;
+    const scope = message.rejectedMessageScope;
+    const rejectedMode = scope && typeof scope === "object" && !Array.isArray(scope)
+      ? scope as Record<string, unknown> : undefined;
+    const effort = rejectedMode?.effort;
+    const modelFamily = rejectedMode?.modelFamily;
+    let rejectedMessageScope: ChatGptWebSendMode | undefined;
+    if (scope !== undefined) {
+      if (!rejectedMessageSize || inputRejected !== true || !isChatGptWebEffort(effort)
+        || (modelFamily !== undefined && modelFamily !== "5.6" && modelFamily !== "6" && modelFamily !== "6.2")) {
+        throw new Error("Launcher browser helper rejection scope is invalid");
+      }
+      rejectedMessageScope = { effort, ...(modelFamily === undefined ? {} : { modelFamily }) };
+    }
     const structured = status !== undefined
       || errorType !== undefined
       || code !== undefined
@@ -201,6 +244,7 @@ function parseHelperMessage(line: string): HelperMessage {
           chars: rejectedMessageSize.chars as number,
           tokens: rejectedMessageSize.tokens as number,
         } } : {}),
+        ...(rejectedMessageScope ? { rejectedMessageScope } : {}),
       } : {}),
     };
   }
@@ -319,6 +363,7 @@ export class LauncherBrowserHelperClient {
             ...(turn.retainConversation ? { retainConversation: true } : {}),
             ...(turn.requireRetainedConversation ? { requireRetainedConversation: true } : {}),
             ...(turn.conversationKey ? { conversationKey: turn.conversationKey } : {}),
+            ...(turn.resolveMessageLimitScope ? { resolveMessageLimitScope: true } : {}),
             ...(turn.recoveryRetry ? { recoveryRetry: true } : {}),
             ...(turn.compaction ? { compaction: true } : {}),
             ...(turn.captureLunaCheckpoint ? { captureLunaCheckpoint: true } : {}),
@@ -544,7 +589,9 @@ export class LauncherBrowserHelperClient {
       }
       else if (message.event === "prepared_selected") {
         const prepare = message.reused ? pending.turn.prepareResume : pending.turn.prepare;
-        void Promise.resolve().then(() => prepare?.(message.transactionId)).then(prepared => {
+        void Promise.resolve().then(() => pending.turn.onPreparedSelected?.(
+          message.reused, message.transactionId, message.account,
+        )).then(() => prepare?.(message.transactionId)).then(prepared => {
           if (!prepared) throw new Error("Launcher browser helper selected an unavailable continuation prompt");
           if (this.pending.get(message.id) !== pending) {
             prepared.release();
@@ -554,23 +601,24 @@ export class LauncherBrowserHelperClient {
           if (prepared.skillFiles?.length && !this.helperFeatures.has("skill-attachments")) {
             throw new Error("Launcher browser helper does not support skill attachments; update or restart the launcher");
           }
-          return Promise.resolve(pending.turn.onPreparedSelected?.(message.reused, message.transactionId)).then(() => {
-            if (this.pending.get(message.id) !== pending) return;
-            return this.send({
-              type: "prepared_selected_ack",
-              id: message.id,
-              prepared: {
-                text: prepared.text,
-                images: prepared.images,
-                ...(prepared.turnToken ? { turnToken: prepared.turnToken } : {}),
-                ...(prepared.skillFiles ? { skillFiles: prepared.skillFiles } : {}),
-                ...(prepared.multipart ? { multipart: prepared.multipart } : {}),
-                ...(prepared.contextTokenBreakdown ? { contextTokenBreakdown: prepared.contextTokenBreakdown } : {}),
-                ...(prepared.trimmedCompactionMessages !== undefined
-                  ? { trimmedCompactionMessages: prepared.trimmedCompactionMessages }
-                  : {}),
-              } satisfies CompiledChatGptWebPrompt,
-            });
+          if (prepared.multipart?.stagingEffort && !this.helperFeatures.has("message-limit-staging-mode")) {
+            throw new Error("Restart Codex Web GPT to load the browser helper that supports scoped message limits.");
+          }
+          if (this.pending.get(message.id) !== pending) return;
+          return this.send({
+            type: "prepared_selected_ack",
+            id: message.id,
+            prepared: {
+              text: prepared.text,
+              images: prepared.images,
+              ...(prepared.turnToken ? { turnToken: prepared.turnToken } : {}),
+              ...(prepared.skillFiles ? { skillFiles: prepared.skillFiles } : {}),
+              ...(prepared.multipart ? { multipart: prepared.multipart } : {}),
+              ...(prepared.contextTokenBreakdown ? { contextTokenBreakdown: prepared.contextTokenBreakdown } : {}),
+              ...(prepared.trimmedCompactionMessages !== undefined
+                ? { trimmedCompactionMessages: prepared.trimmedCompactionMessages }
+                : {}),
+            } satisfies CompiledChatGptWebPrompt,
           });
         }).catch(error => this.abortWithLocalFailure(
           message.id,
@@ -606,6 +654,7 @@ export class LauncherBrowserHelperClient {
           inputRejected: message.inputRejected,
           retainedConversationPreserved: message.retainedConversationPreserved,
           rejectedMessageSize: message.rejectedMessageSize,
+          rejectedMessageScope: message.rejectedMessageScope,
         })
         : message.name === "AbortError"
           ? new DOMException(message.message, "AbortError")

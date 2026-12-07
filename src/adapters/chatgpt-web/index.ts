@@ -1,8 +1,12 @@
 import { createHash, randomBytes } from "node:crypto";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { isChatGptWebZeroRiskBackendModel, supportsChatGptWebBiggerContext } from "../../chatgpt-web-models";
-import { runWithMessageLimitRecovery, type ChatGptMessageLimits } from "./message-limit-recovery";
-import { defaultBrokerEndpoint, expandUserPath, resolveBrokerEndpoint } from "../../config";
+import {
+  ChatGptMessageLimitStore,
+  ChatGptMessageLimitSession,
+  runWithMessageLimitRecovery,
+} from "./message-limit-recovery";
+import { defaultBrokerEndpoint, expandUserPath, getConfigDir, resolveBrokerEndpoint } from "../../config";
 import {
   cancelLauncherManualTurn,
   endLauncherManualTurn,
@@ -426,6 +430,9 @@ export function createChatGptWebAdapter(
       ? resolve(expandUserPath(provider.chatgptWeb.lunaCheckpointStatePath))
       : undefined,
   );
+  const messageLimitStore = ChatGptMessageLimitStore.forProfile(
+    getConfigDir(),
+  );
   const currentUsageInput = (parsed: CodexParsedRequest): CodexParsedRequest => (
     parsed.modelId === CHATGPT_WEB_LUNA_MODEL_ID && !experimentalBiggerContext && !parsed._compactionRequest
       ? lunaCheckpointStore.apply(parsed).parsed
@@ -485,15 +492,18 @@ export function createChatGptWebAdapter(
         resolveChatGptWebModelMode(parsed.modelId, parsed.options.reasoning, turnCapabilities).effort,
         parsed._chatgptModelFamily,
       );
-    let messageLimits: ChatGptMessageLimits | undefined;
-    const runBrowser = (turn: Parameters<typeof worker.run>[0]) => messageLimitRecoveryEnabled
-      ? runWithMessageLimitRecovery(turn, next => worker.run(next), limits => { messageLimits = limits; })
+    const messageLimitSession = messageLimitRecoveryEnabled
+      ? new ChatGptMessageLimitSession(parsed.modelId, messageLimitStore)
+      : undefined;
+    const messageLimitScope = messageLimitSession ? { resolveMessageLimitScope: true as const } : {};
+    const runBrowser = (turn: Parameters<typeof worker.run>[0]) => messageLimitSession
+      ? runWithMessageLimitRecovery(turn, next => worker.run(next), messageLimitSession)
       : worker.run(turn);
     const preparePrompt = (input: CodexParsedRequest, transactionId?: string, turnToken?: string) => {
       const compile = experimentalBiggerContext ? compileBiggerContextPrompt : compileChatGptWebPrompt;
       return compile(input, turnCapabilities, turnToken, {
         appName: worker.appName, includeContextTokenBreakdown: true, captureLunaCheckpoint, experimentalSkillAttachments,
-        multipartTransactionId: transactionId, messageLimits,
+        multipartTransactionId: transactionId, resolveMessageLimits: messageLimitSession?.resolve,
       });
     };
     if (captureLunaCheckpoint) {
@@ -742,6 +752,7 @@ export function createChatGptWebAdapter(
         reasoning: parsed.options.reasoning,
         ...(parsed._chatgptModelFamily ? { modelFamily: parsed._chatgptModelFamily } : {}),
         capabilities: turnCapabilities,
+        ...messageLimitScope,
         prepare: transactionId => prepareWith(checkpointInput.parsed, transactionId),
         ...(resumeInput ? { prepareResume: (transactionId?: string) => prepareWith(resumeInput, transactionId) } : {}),
         ...(retainConversation ? { retainConversation: true, conversationKey } : {}),
@@ -805,6 +816,7 @@ export function createChatGptWebAdapter(
       reasoning: parsed.options.reasoning,
       ...(parsed._chatgptModelFamily ? { modelFamily: parsed._chatgptModelFamily } : {}),
       capabilities: turnCapabilities,
+      ...messageLimitScope,
       prepare: transactionId => prepareWith(checkpointInput.parsed, transactionId),
       ...(resumeInput ? { prepareResume: (transactionId?: string) => prepareWith(resumeInput, transactionId) } : {}),
       ...(retainConversation ? { retainConversation: true, conversationKey } : {}),

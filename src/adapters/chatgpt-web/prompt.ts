@@ -12,14 +12,17 @@ import {
   supportsChatGptWebBiggerContext,
 } from "../../chatgpt-web-models";
 import { ChatGptWebAdapterError } from "./adapter-error";
-import type { ChatGptMessageLimits } from "./message-limit-recovery";
+import type { ResolveChatGptMessageLimits } from "./message-limit-recovery";
 import { restoreCompactionTaskMessages } from "./compaction-continuation";
 import { chatGptTurnUserRevisionHistory, extractChatGptTurnIdentity } from "./environment";
 import { estimateCompiledChatGptWebInputTokens, measureChatGptWebTransport } from "./input-tokens";
 import { estimateTokens } from "../../lib/token-estimate";
 import type { CodexAssistantContentPart, CodexContentPart, CodexMessage, CodexParsedRequest } from "../../types";
 import { isOnePixelPngDataUrl, isReadableCompactionSummaryText } from "../../responses/compaction";
-import { CHATGPT_WEB_LUNA_MODEL_ID, CHATGPT_WEB_MODEL_ID, chatGptWebStagingEfforts, resolveChatGptWebModelMode, type ChatGptWebCapabilities } from "./model";
+import {
+  CHATGPT_WEB_LUNA_MODEL_ID, CHATGPT_WEB_MODEL_ID, chatGptWebStagingEfforts, resolveChatGptWebModelMode,
+  resolveChatGptWebStagingFamily, type ChatGptWebCapabilities, type ChatGptWebSendMode,
+} from "./model";
 import {
   CHATGPT_LUNA_CHECKPOINT_MARKER,
   CHATGPT_LUNA_CHECKPOINT_MAX_TOKENS,
@@ -61,7 +64,7 @@ export interface CompileChatGptWebPromptOptions {
   /** Reject a smaller compaction transport before it discards any history. */
   requireCompleteHistory?: boolean;
   /** Confirmed server-side per-message limits used only for bounded size-rejection recovery. */
-  messageLimits?: ChatGptMessageLimits;
+  resolveMessageLimits?: ResolveChatGptMessageLimits;
   /** Capture only when preparing a real browser submission, not during budget-planning probes. */
   includeContextTokenBreakdown?: boolean;
   /**
@@ -87,6 +90,8 @@ export function isChatGptWebMultipartPartCount(value: number): value is ChatGptW
 export interface ChatGptWebMultipartPrompt {
   parts: ChatGptWebMultipartParts;
   commit: string;
+  /** Staging effort already checked against the corresponding learned cap. */
+  stagingEffort?: ChatGptWebSendMode["effort"];
 }
 
 export interface ChatGptWebMultipartStage {
@@ -381,8 +386,16 @@ interface MultipartRecordWeight {
   chars: number;
 }
 
+interface MultipartPartBudget extends MultipartRecordWeight {
+  tokenLimit: number;
+  charLimit: number;
+}
+
 function serializeMultipartContext(value: unknown): string {
-  const json = withoutRetiredTurnHandles(JSON.stringify(value));
+  return protectMultipartJson(withoutRetiredTurnHandles(JSON.stringify(value)));
+}
+
+function protectMultipartJson(json: string): string {
   // #886: even fenced JSON can enter ChatGPT's rich user-message renderer, which
   // rewrites escaped quotes and Markdown and auto-links URLs. Encode string
   // lexemes only; structural JSON punctuation and decoded context stay unchanged.
@@ -392,63 +405,65 @@ function serializeMultipartContext(value: unknown): string {
   ));
 }
 
-function multipartRecordWeight(record: MultipartContextRecord): MultipartRecordWeight {
+function multipartRecordWeight(record: MultipartContextRecord, modelId: string): MultipartRecordWeight {
   const text = serializeMultipartContext(record);
-  return { tokens: estimateTokens(text) + 1, chars: text.length + 1 };
+  return { tokens: estimateTokens(text, modelId) + 1, chars: text.length + 1 };
 }
 
-/** Split oversized records into lossless fragments that fit the learned per-message budget. */
-function fragmentOversizedRecords(
-  records: readonly MultipartContextRecord[],
-  budget: MultipartRecordWeight,
-): MultipartContextRecord[] {
-  return records.flatMap((record, recordIndex) => {
-    const weight = multipartRecordWeight(record);
-    if (weight.chars <= budget.chars && weight.tokens <= budget.tokens) return [record];
-    let text: string;
-    let makeFragment: (chunk: string, index: number, total: number) => MultipartContextFragment;
-    if (record.kind === "message" && record.message.role === "tool_result"
-      && typeof record.message.content === "string" && record.message.content.length > 0) {
-      const { content, ...message } = record.message;
-      // Escaping the whole serialized record inside a fragment can push large JSON tool
-      // results over the aggregate context limit even when the original context fits.
-      text = redactRetiredTurnHandles(content);
-      makeFragment = (chunk, index, total) => ({
-        kind: "tool_result_fragment", message_index: record.message_index,
-        fragment_index: index, total_fragments: total,
-        ...(index === 0 ? { message } : {}),
-        text: chunk,
-      });
-    } else {
-      text = withoutRetiredTurnHandles(JSON.stringify(record));
-      makeFragment = (chunk, index, total) => ({
-        kind: "record_fragment", record_index: recordIndex,
-        fragment_index: index, total_fragments: total, json: chunk,
-      });
-    }
-    const fragments: MultipartContextFragment[] = [];
-    let offset = 0;
-    while (offset < text.length) {
-      let length = Math.min(text.length - offset, budget.chars);
-      while (length > 0) {
-        const end = offset + length;
-        if (/[\uD800-\uDBFF]/.test(text.charAt(end - 1)) && /[\uDC00-\uDFFF]/.test(text.charAt(end))) {
-          length -= 1;
-          if (!length) break;
-        }
-        const candidate = makeFragment(text.slice(offset, offset + length), fragments.length, text.length);
-        const size = multipartRecordWeight(candidate);
-        if (size.chars <= budget.chars && size.tokens <= budget.tokens) break;
-        // A proportional reduction avoids re-encoding nearly identical slices through a
-        // binary search. Measure the result again because token density can vary within a record.
-        length = Math.floor(length * Math.min(0.98, budget.chars / size.chars, budget.tokens / size.tokens));
-      }
-      if (!length) throw new Error("The learned message budget cannot carry a context fragment");
-      fragments.push(makeFragment(text.slice(offset, offset + length), fragments.length, 0));
-      offset += length;
-    }
-    return fragments.map(fragment => ({ ...fragment, total_fragments: fragments.length }));
-  });
+/** Serialized lower bound used to skip fragment plans that cannot fit in aggregate. */
+function multipartMinimumRecordChars(record: MultipartContextRecord): number {
+  if (record.kind === "message" && record.message.role === "tool_result"
+    && typeof record.message.content === "string") {
+    const { content, ...metadata } = record.message;
+    const fragment: MultipartContextFragment = {
+      kind: "tool_result_fragment",
+      message_index: record.message_index,
+      fragment_index: 0,
+      total_fragments: 1,
+      message: JSON.parse(withoutRetiredTurnHandles(JSON.stringify(metadata))) as Record<string, unknown>,
+      text: redactRetiredTurnHandles(content),
+    };
+    return Math.min(
+      serializeMultipartContext(record).length,
+      serializeMultipartContext(fragment).length,
+    );
+  }
+  const encoded = serializeMultipartContext(record).length;
+  if (record.kind !== "message" && record.kind !== "system") return encoded;
+  const fragment: MultipartContextFragment = {
+    kind: "record_fragment",
+    record_index: 0,
+    fragment_index: 0,
+    total_fragments: 1,
+    json: withoutRetiredTurnHandles(JSON.stringify(record)),
+  };
+  return Math.min(encoded, serializeMultipartContext(fragment).length);
+}
+
+function multipartMinimumRecordTokens(record: MultipartContextRecord, modelId: string): number {
+  const encoded = estimateTokens(serializeMultipartContext(record), modelId);
+  if (record.kind === "message" && record.message.role === "tool_result"
+    && typeof record.message.content === "string") {
+    const { content, ...metadata } = record.message;
+    const fragment: MultipartContextFragment = {
+      kind: "tool_result_fragment",
+      message_index: record.message_index,
+      fragment_index: 0,
+      total_fragments: 1,
+      message: JSON.parse(withoutRetiredTurnHandles(JSON.stringify(metadata))) as Record<string, unknown>,
+      text: redactRetiredTurnHandles(content),
+    };
+    return Math.min(encoded, estimateTokens(serializeMultipartContext(fragment), modelId));
+  }
+  if (record.kind !== "message" && record.kind !== "system") return encoded;
+  const fragment: MultipartContextFragment = {
+    kind: "record_fragment",
+    record_index: 0,
+    fragment_index: 0,
+    total_fragments: 1,
+    json: withoutRetiredTurnHandles(JSON.stringify(record)),
+  };
+  return Math.min(encoded, estimateTokens(serializeMultipartContext(fragment), modelId));
 }
 
 function contextTokenBreakdown(
@@ -488,7 +503,7 @@ function partitionMultipartRecordWeights(
     totalTokens += weight.tokens;
     totalChars += weight.chars;
   }
-  let upper = load(0, totalTokens, totalChars);
+  let upper = Math.max(...budgets.map((_budget, part) => load(part, totalTokens, totalChars)));
   const boundaries = (capacity: number): number[] => {
     let offset = 0;
     return budgets.map((_budget, part) => {
@@ -526,9 +541,10 @@ function partitionMultipartContext(
   records: readonly MultipartContextRecord[],
   totalParts: ChatGptWebMultipartPartCount,
   budgets: readonly MultipartRecordWeight[],
+  modelId: string,
 ): ChatGptWebMultipartParts {
   if (budgets.length !== totalParts) throw new Error("ChatGPT multipart budget count does not match parts");
-  const weights = records.map(multipartRecordWeight);
+  const weights = records.map(record => multipartRecordWeight(record, modelId));
   const boundaries = partitionMultipartRecordWeights(weights, budgets);
   let offset = 0;
   const groups = boundaries.map(end => {
@@ -544,6 +560,279 @@ function partitionMultipartContext(
     records: group,
   }));
   return payloads;
+}
+
+type PackedMultipartRecord = string | { source: number; value: MultipartContextFragment };
+
+function encodePackedMultipartRecord(record: PackedMultipartRecord): string {
+  return typeof record === "string" ? record : protectMultipartJson(JSON.stringify(record.value));
+}
+
+function multipartPayload(records: readonly string[], index: number, totalParts: number): string {
+  const empty = JSON.stringify({ version: 1, part_index: index + 1, total_parts: totalParts, records: [] });
+  return empty.slice(0, -2) + records.join(",") + "]}";
+}
+
+function multipartMessage(
+  parts: ChatGptWebMultipartParts, multipart: ChatGptWebMultipartPrompt, index: number, transactionId: string,
+): string {
+  return index === parts.length - 1
+    ? formatChatGptWebMultipartCommit({ ...multipart, parts }, transactionId)
+    : formatChatGptWebMultipartStage(parts[index]!, transactionId, index + 1, parts.length).text;
+}
+
+function multipartPartsFit(
+  parts: ChatGptWebMultipartParts, multipart: ChatGptWebMultipartPrompt,
+  budgets: readonly MultipartPartBudget[], transactionId: string, modelId: string,
+): boolean {
+  return parts.every((_part, index) => {
+    const text = multipartMessage(parts, multipart, index, transactionId);
+    return text.length <= budgets[index]!.charLimit
+      && estimateTokens(text, modelId) <= budgets[index]!.tokenLimit;
+  });
+}
+
+function hasFragmentableMultipartGap(
+  records: readonly MultipartContextRecord[], parts: ChatGptWebMultipartParts,
+  multipart: ChatGptWebMultipartPrompt, budgets: readonly MultipartPartBudget[],
+  transactionId: string, modelId: string,
+): boolean {
+  let nextRecordIndex = 0;
+  for (let partIndex = 0; partIndex < parts.length - 1; partIndex += 1) {
+    const payload = JSON.parse(parts[partIndex]!) as { records?: unknown[] };
+    nextRecordIndex += payload.records?.length ?? 0;
+    if (nextRecordIndex >= records.length) return false;
+    const message = multipartMessage(parts, multipart, partIndex, transactionId);
+    const remainingChars = budgets[partIndex]!.charLimit - message.length;
+    if (remainingChars < 512) continue;
+    const remainingTokens = budgets[partIndex]!.tokenLimit - estimateTokens(message, modelId);
+    if (remainingTokens < 64) continue;
+    const record = records[nextRecordIndex]!;
+    const weight = multipartRecordWeight(record, modelId);
+    if (weight.chars <= remainingChars && weight.tokens <= remainingTokens) continue;
+    const source = multipartFragmentSource(record, nextRecordIndex);
+    if (source && source.text.length >= 256) return true;
+  }
+  return false;
+}
+
+function multipartFragmentSource(record: MultipartContextRecord, recordIndex: number): {
+  text: string;
+  makeFragment: (chunk: string, index: number, total: number) => MultipartContextFragment;
+} | undefined {
+  if (record.kind === "message" && record.message.role === "tool_result"
+    && typeof record.message.content === "string" && record.message.content.length > 0) {
+    const { content, ...metadata } = record.message;
+    const message = JSON.parse(withoutRetiredTurnHandles(JSON.stringify(metadata))) as Record<string, unknown>;
+    return {
+      text: redactRetiredTurnHandles(content),
+      makeFragment: (chunk, index, total) => ({
+        kind: "tool_result_fragment", message_index: record.message_index,
+        fragment_index: index, total_fragments: total,
+        ...(index === 0 ? { message } : {}), text: chunk,
+      }),
+    };
+  }
+  if (record.kind === "message" || record.kind === "system") {
+    return {
+      text: withoutRetiredTurnHandles(JSON.stringify(record)),
+      makeFragment: (chunk, index, total) => ({
+        kind: "record_fragment", record_index: recordIndex,
+        fragment_index: index, total_fragments: total, json: chunk,
+      }),
+    };
+  }
+  // Records already fragmented by the recovery path stay atomic here, avoiding nested fragment
+  // protocols. They can move to the next part, where their measured size fits.
+  return undefined;
+}
+
+/** Fill actual formatted-message gaps when atomic record partitioning cannot fit the budget. */
+function partitionAtMessageBoundaries(
+  records: readonly MultipartContextRecord[], multipart: ChatGptWebMultipartPrompt,
+  budgets: readonly MultipartPartBudget[], transactionId: string, modelId: string,
+): ChatGptWebMultipartParts | undefined {
+  const encoded = records.map(record => serializeMultipartContext(record));
+  const minimumChars = records.reduce((sum, record) => sum + multipartMinimumRecordChars(record), 0);
+  if (minimumChars > budgets.reduce((sum, budget) => sum + budget.chars, 0)) return undefined;
+  const totalParts = budgets.length;
+  for (const reserve of [0, 64]) {
+    const parts = [...multipart.parts];
+    const groups: PackedMultipartRecord[][] = parts.map(() => []);
+    const fragmentCounts = new Map<number, number>();
+    const fragmentSourceIds = new Map<number, number>();
+    const usedFragmentSourceIds = new Set(records.flatMap(record => {
+      if (record.kind === "record_fragment") return [record.record_index];
+      if (record.kind === "message") return [record.message_index];
+      return [];
+    }));
+    let nextFragmentSourceId = 0;
+    const fragmentSourceId = (index: number): number => {
+      const existing = fragmentSourceIds.get(index);
+      if (existing !== undefined) return existing;
+      while (usedFragmentSourceIds.has(nextFragmentSourceId)) nextFragmentSourceId += 1;
+      const id = nextFragmentSourceId++;
+      usedFragmentSourceIds.add(id);
+      fragmentSourceIds.set(index, id);
+      return id;
+    };
+    let recordIndex = 0;
+    let offset = 0;
+    let source: ReturnType<typeof multipartFragmentSource>;
+    for (let partIndex = 0; partIndex < totalParts; partIndex += 1) {
+      const group = groups[partIndex]!;
+      let prefix: string[] = [];
+      const fits = (payload: string): boolean => {
+        parts[partIndex] = payload;
+        const text = multipartMessage(parts, multipart, partIndex, transactionId);
+        return text.length <= budgets[partIndex]!.charLimit
+          && estimateTokens(text, modelId) <= budgets[partIndex]!.tokenLimit - reserve;
+      };
+      while (recordIndex < records.length) {
+        if (offset === 0) {
+          const end = largestFittingMultipartIndex(recordIndex, encoded.length, candidate =>
+            fits(multipartPayload(prefix.concat(encoded.slice(recordIndex, candidate)), partIndex, totalParts)));
+          if (end > recordIndex) {
+            const whole = encoded.slice(recordIndex, end);
+            group.push(...whole);
+            prefix = prefix.concat(whole);
+            recordIndex = end;
+            if (recordIndex === records.length) break;
+          }
+        }
+        const sourceId = fragmentSourceId(recordIndex);
+        source = multipartFragmentSource(records[recordIndex]!, sourceId);
+        if (!source) break;
+        const start = offset;
+        const fragmentIndex = fragmentCounts.get(sourceId) ?? 0;
+        const makeRecord = (end: number): PackedMultipartRecord => ({
+          source: sourceId,
+          value: source!.makeFragment(source!.text.slice(start, end), fragmentIndex, totalParts),
+        });
+        const payloadFor = (candidate: number): string => multipartPayload(
+          prefix.concat(encodePackedMultipartRecord(makeRecord(multipartFragmentBoundary(source!.text, candidate)))),
+          partIndex,
+          totalParts,
+        );
+        const messageTextFor = (payload: string): string => {
+          parts[partIndex] = payload;
+          return multipartMessage(parts, multipart, partIndex, transactionId);
+        };
+        const endByChars = largestFittingMultipartIndex(start,
+          Math.min(source.text.length, start + budgets[partIndex]!.charLimit), candidate => {
+          const boundary = multipartFragmentBoundary(source!.text, candidate);
+          return boundary > start && messageTextFor(payloadFor(boundary)).length <= budgets[partIndex]!.charLimit;
+        });
+        let end = endByChars;
+        if (end > start && estimateTokens(messageTextFor(payloadFor(end)), modelId) > budgets[partIndex]!.tokenLimit - reserve) {
+          end = largestFittingMultipartIndex(start, end, candidate => {
+            const boundary = multipartFragmentBoundary(source!.text, candidate);
+            return boundary > start
+              && estimateTokens(messageTextFor(payloadFor(boundary)), modelId) <= budgets[partIndex]!.tokenLimit - reserve;
+          });
+        }
+        const boundary = multipartFragmentBoundary(source.text, end);
+        if (boundary <= start) break;
+        const fragment = makeRecord(boundary);
+        group.push(fragment);
+        fragmentCounts.set(sourceId, fragmentIndex + 1);
+        offset = boundary;
+        if (offset < source.text.length) break;
+        prefix.push(encodePackedMultipartRecord(fragment));
+        recordIndex += 1;
+        offset = 0;
+      }
+      parts[partIndex] = multipartPayload(group.map(encodePackedMultipartRecord), partIndex, totalParts);
+    }
+    if (recordIndex !== records.length) continue;
+    const finalized = groups.map((group, index) => multipartPayload(group.map(record =>
+      typeof record === "string" ? record : encodePackedMultipartRecord({
+        ...record, value: { ...record.value, total_fragments: fragmentCounts.get(record.source)! },
+      })), index, totalParts));
+    validateMultipartReconstruction(records, finalized);
+    if (multipartPartsFit(finalized, multipart, budgets, transactionId, modelId)) return finalized;
+  }
+  return undefined;
+}
+
+function largestFittingMultipartIndex(lower: number, upper: number, fits: (candidate: number) => boolean): number {
+  while (lower < upper) {
+    const middle = Math.ceil((lower + upper) / 2);
+    if (fits(middle)) lower = middle;
+    else upper = middle - 1;
+  }
+  return lower;
+}
+
+function multipartFragmentBoundary(text: string, end: number): number {
+  const before = text.charCodeAt(end - 1);
+  const after = text.charCodeAt(end);
+  return before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff ? end - 1 : end;
+}
+
+function validateMultipartReconstruction(
+  original: readonly MultipartContextRecord[], parts: ChatGptWebMultipartParts,
+): void {
+  const wireRecords = parts.flatMap((part, index) => {
+    const payload = JSON.parse(part) as {
+      version?: number;
+      part_index?: number;
+      total_parts?: number;
+      records?: unknown;
+    };
+    if (payload.version !== 1 || payload.part_index !== index + 1
+      || payload.total_parts !== parts.length || !Array.isArray(payload.records)) {
+      throw new Error("ChatGPT multipart payload manifest is inconsistent");
+    }
+    return payload.records as MultipartContextRecord[];
+  });
+  const reconstructed: MultipartContextRecord[] = [];
+  for (let index = 0; index < wireRecords.length;) {
+    const record = wireRecords[index]!;
+    if (record.kind === "record_fragment") {
+      const group: Extract<MultipartContextFragment, { kind: "record_fragment" }>[] = [];
+      while (wireRecords[index]?.kind === "record_fragment"
+        && (wireRecords[index] as Extract<MultipartContextFragment, { kind: "record_fragment" }>).record_index
+          === record.record_index) {
+        group.push(wireRecords[index] as Extract<MultipartContextFragment, { kind: "record_fragment" }>);
+        index += 1;
+      }
+      if (group.some((fragment, fragmentIndex) =>
+        fragment.fragment_index !== fragmentIndex || fragment.total_fragments !== group.length
+        || typeof fragment.json !== "string")) {
+        throw new Error("ChatGPT multipart record fragments are incomplete or out of order");
+      }
+      reconstructed.push(JSON.parse(group.map(fragment => fragment.json).join("")) as MultipartContextRecord);
+      continue;
+    }
+    if (record.kind === "tool_result_fragment") {
+      const group: Extract<MultipartContextFragment, { kind: "tool_result_fragment" }>[] = [];
+      while (wireRecords[index]?.kind === "tool_result_fragment"
+        && (wireRecords[index] as Extract<MultipartContextFragment, { kind: "tool_result_fragment" }>).message_index
+          === record.message_index) {
+        group.push(wireRecords[index] as Extract<MultipartContextFragment, { kind: "tool_result_fragment" }>);
+        index += 1;
+      }
+      const metadata = group[0]?.message;
+      if (!metadata || Object.hasOwn(metadata, "content") || group.some((fragment, fragmentIndex) =>
+        fragment.fragment_index !== fragmentIndex || fragment.total_fragments !== group.length
+        || typeof fragment.text !== "string" || (fragmentIndex > 0 && fragment.message !== undefined))) {
+        throw new Error("ChatGPT multipart tool-result fragments are incomplete or out of order");
+      }
+      reconstructed.push({
+        kind: "message",
+        message_index: record.message_index,
+        message: { ...metadata, content: group.map(fragment => fragment.text).join("") },
+      });
+      continue;
+    }
+    reconstructed.push(record);
+    index += 1;
+  }
+  const expected = original.map(record => JSON.parse(serializeMultipartContext(record)) as MultipartContextRecord);
+  if (JSON.stringify(reconstructed) !== JSON.stringify(expected)) {
+    throw new Error("ChatGPT multipart packing did not reconstruct the original context records exactly");
+  }
 }
 
 export function chatGptReadOnlyContextWarning(
@@ -815,49 +1104,96 @@ export function compileChatGptWebPrompt(
       // before submitting anything; no context is truncated and no failed upload is replayed.
       const available = chatGptWebStagingEfforts(backendModel, capabilities, parsed._chatgptModelFamily);
       const stagingEfforts = capabilities.proAvailable && !parsed._compactionRequest ? available.slice(-1) : available;
+      const finalFamily = parsed._chatgptModelFamily;
+      const finalLimits = options?.resolveMessageLimits?.({ effort: mode.effort, modelFamily: finalFamily });
+      const attachmentTokens = skillFileTokens(skillFiles, parsed.modelId);
       const emptyParts = multipart.parts;
+      let hasLearnedLimits = finalLimits !== undefined;
       for (const stagingEffort of stagingEfforts) {
         multipart.parts = emptyParts;
+        const stagingFamily = resolveChatGptWebStagingFamily(finalFamily, mode.effort, stagingEffort);
+        const stagingLimits = options?.resolveMessageLimits?.({ effort: stagingEffort, modelFamily: stagingFamily });
+        hasLearnedLimits ||= stagingLimits !== undefined;
         const budgets = multipart.parts.map((payload, index) => {
           const final = index === multipart.parts.length - 1;
           const effort = final ? mode.effort : stagingEffort;
-          const limits = resolveChatGptWebTransportLimits(backendModel, effort, capabilities, parsed._chatgptModelFamily);
+          const limits = resolveChatGptWebTransportLimits(backendModel, effort, capabilities, final ? finalFamily : stagingFamily);
+          const learned = final ? finalLimits : stagingLimits;
           const nativeTokenLimit = final
-            ? resolveChatGptWebMessageTokenBudget(backendModel, effort, capabilities,
-              imageTokens + skillFileTokens(skillFiles, parsed.modelId))
+            ? resolveChatGptWebMessageTokenBudget(backendModel, effort, capabilities, imageTokens + attachmentTokens)
             : resolveChatGptWebStagingTokenBudget(backendModel, effort, capabilities);
-          const tokenLimit = Math.min(nativeTokenLimit, (options?.messageLimits?.tokens ?? Infinity)
-            - (final ? skillFileTokens(skillFiles, parsed.modelId) : 0));
+          const tokenLimit = Math.min(nativeTokenLimit, (learned?.tokens ?? Infinity) - (final ? attachmentTokens : 0));
           const charLimit = Math.min(
             limits.browserComposerCharLimit ?? Infinity,
-            options?.messageLimits?.chars ?? Infinity,
+            learned?.chars ?? Infinity,
           );
           const fixedMessage = final
             ? formatChatGptWebMultipartCommit(multipart, transactionId)
             : formatChatGptWebMultipartStage(payload, transactionId, index + 1, multipartParts!).text;
-          const tokens = tokenLimit - estimateTokens(fixedMessage);
+          const tokens = tokenLimit - estimateTokens(fixedMessage, parsed.modelId);
           const chars = charLimit - fixedMessage.length;
-          if (tokens <= 0 || chars <= 0) {
-            throw new ChatGptWebAdapterError(
-              `The Bigger Context ${final ? "final part's instructions and attachments" : "stage wrapper"} exceed the available message budget before any task history is added. Reduce those inputs before retrying.`,
-              { status: 400, errorType: "invalid_request_error", code: "context_length_exceeded", retryable: false },
-            );
-          }
           return { tokens, chars, tokenLimit, charLimit };
         });
-        const recoveryRecords = options?.messageLimits
-          ? fragmentOversizedRecords(records, {
-            tokens: Math.floor(Math.min(...budgets.map(budget => budget.tokens)) * 0.8),
-            chars: Math.floor(Math.min(...budgets.map(budget => budget.chars)) * 0.8),
-          })
-          : records;
-        multipart.parts = partitionMultipartContext(recoveryRecords, multipartParts!, budgets);
-        if (stagingEffort !== stagingEfforts.at(-1) && multipart.parts.some((payload, index) => {
-          const final = index === multipart.parts.length - 1;
-          const text = final ? formatChatGptWebMultipartCommit(multipart, transactionId)
-            : formatChatGptWebMultipartStage(payload, transactionId, index + 1, multipartParts!).text;
-          return estimateTokens(text) > budgets[index]!.tokenLimit || text.length > budgets[index]!.charLimit;
-        })) continue;
+        if (budgets.some(budget => budget.tokens <= 0 || budget.chars <= 0)) {
+          if (budgets.at(-1)!.tokens > 0 && budgets.at(-1)!.chars > 0 && stagingEffort !== stagingEfforts.at(-1)) continue;
+          throw new ChatGptWebAdapterError(
+            "The Bigger Context stage wrapper or final instructions and attachments exceed the available message budget before any task history is added.",
+            { status: 400, errorType: "invalid_request_error", code: "context_length_exceeded", retryable: false },
+          );
+        }
+        const aggregateRecordTokens = estimateTokens(
+          records.map(record => serializeMultipartContext(record)).join(","), parsed.modelId,
+        );
+        const hasToolResultText = records.some(record => record.kind === "message"
+          && record.message.role === "tool_result" && typeof record.message.content === "string");
+        const contextCeiling = resolveChatGptWebMultipartContextWindow(
+          backendModel, mode.effort, capabilities, multipartParts!, parsed._chatgptModelFamily,
+        );
+        const minimumRecordTokens = records.reduce((sum, record) =>
+          sum + multipartMinimumRecordTokens(record, parsed.modelId), 0);
+        const tokenCapacity = budgets.reduce((sum, budget) => sum + budget.tokens, 0);
+        const canRepackAcrossBoundaries = (hasToolResultText || aggregateRecordTokens < contextCeiling)
+          && minimumRecordTokens <= tokenCapacity + records.length * 2
+          && records.reduce((sum, record) => sum + multipartMinimumRecordChars(record), 0)
+            <= budgets.reduce((sum, budget) => sum + budget.chars, 0);
+        let packed = false;
+        try {
+          multipart.parts = partitionMultipartContext(records, multipartParts!, budgets, parsed.modelId);
+          packed = multipartPartsFit(multipart.parts, multipart, budgets, transactionId, parsed.modelId);
+        } catch (error) {
+          if (!(error instanceof Error && error.message === "ChatGPT multipart context partition lost records")) throw error;
+        }
+        const shouldFillGaps = packed && hasFragmentableMultipartGap(
+          records, multipart.parts, multipart, budgets, transactionId, parsed.modelId,
+        );
+        if (canRepackAcrossBoundaries && (!packed || ((stagingLimits || finalLimits) && shouldFillGaps))) {
+          const repacked = partitionAtMessageBoundaries(records, multipart, budgets, transactionId, parsed.modelId);
+          if (repacked) {
+            multipart.parts = repacked;
+            packed = true;
+          }
+        }
+        if (!packed) {
+          if (stagingEffort !== stagingEfforts.at(-1)) continue;
+          if (parsed._compactionRequest && !options?.requireCompleteHistory && !hasLearnedLimits) {
+            multipart.parts = [
+              serializeMultipartContext({ version: 1, part_index: 1, total_parts: multipartParts, records }),
+              ...emptyParts.slice(1),
+            ];
+            validateMultipartReconstruction(records, multipart.parts);
+            return { text: multipart.commit, images, ...attachments, multipart };
+          }
+          throw new ChatGptWebAdapterError(
+            "The complete task cannot fit within the available per-message Bigger Context limits. Reduce or compact the context before retrying.",
+            {
+              status: 400,
+              errorType: "invalid_request_error",
+              code: hasLearnedLimits ? "chatgpt_message_transport_capacity_exceeded" : "context_length_exceeded",
+              retryable: false,
+            },
+          );
+        }
+        validateMultipartReconstruction(records, multipart.parts);
         return { text: multipart.commit, images, ...attachments, multipart };
       }
       throw new Error("No Bigger Context staging allocation is available");
@@ -887,22 +1223,34 @@ export function compileChatGptWebPrompt(
     parsed, extractChatGptTurnIdentity(parsed), chatGptTurnUserRevisionHistory(parsed),
   ));
   const initialMessageCount = sourceMessages.length;
-  let compiled = build(sourceMessages);
-  if (!parsed._compactionRequest) return compiled;
+  if (!parsed._compactionRequest) return build(sourceMessages);
+
+  let compiled: CompiledChatGptWebPrompt | undefined;
+  const buildCompactionCandidate = (): void => {
+    try {
+      compiled = build(sourceMessages, initialMessageCount - sourceMessages.length);
+    } catch (error) {
+      if (error instanceof ChatGptWebAdapterError
+        && ["context_length_exceeded", "chatgpt_message_transport_capacity_exceeded"].includes(error.code)) {
+        compiled = undefined;
+        return;
+      }
+      throw error;
+    }
+  };
+  buildCompactionCandidate();
 
   // Match browser-worker's exclusive transaction ceiling, including wrappers, acknowledgements,
   // attachments and the platform reserve. The legacy inline byte cap does not apply to multipart.
   // Individual records remain atomic; browser preflight still rejects any part that cannot fit.
-  const multipartTokenBudget = compiled.multipart ? resolveChatGptWebMultipartContextWindow(
-    backendModel, mode.effort, capabilities, compiled.multipart.parts.length, parsed._chatgptModelFamily,
+  const multipartTokenBudget = multipartParts !== undefined ? resolveChatGptWebMultipartContextWindow(
+    backendModel, mode.effort, capabilities, multipartParts, parsed._chatgptModelFamily,
   ) : undefined;
   const exceedsCompactionBudget = (): boolean => {
+    if (!compiled) return true;
     if (!compiled.multipart) return chatGptPromptJsonBytes(compiled.text) > CHATGPT_COMPACTION_PROMPT_JSON_BYTE_BUDGET;
     const transport = measureChatGptWebTransport(compiled, parsed.modelId, options?.multipartTransactionId);
-    const learned = options?.messageLimits;
-    return transport.estimatedInputTokens >= multipartTokenBudget!
-      || (learned !== undefined && (transport.maxMessageChars > learned.chars
-        || Math.max(transport.maxStageMessageTokens, transport.finalMessageTokens) > learned.tokens));
+    return transport.estimatedInputTokens >= multipartTokenBudget!;
   };
 
   if (options?.requireCompleteHistory) {
@@ -910,7 +1258,7 @@ export function compileChatGptWebPrompt(
       "The complete compaction history exceeds this transport's budget.",
       { status: 400, errorType: "invalid_request_error", code: "context_length_exceeded", retryable: false },
     );
-    return compiled;
+    return compiled!;
   }
 
   // A cumulative checkpoint may be the only remaining account of earlier work. Preserve the
@@ -924,19 +1272,21 @@ export function compileChatGptWebPrompt(
     sourceMessages.splice(discardIndex, 1);
     if (checkpointIndex > discardIndex) checkpointIndex -= 1;
     // Rebuild attachments and count the omission notice inside the same transport budget.
-    compiled = build(sourceMessages, initialMessageCount - sourceMessages.length);
+    buildCompactionCandidate();
   }
   if (exceedsCompactionBudget()) {
-    if (compiled.multipart) {
+    if (compiled?.multipart) {
       const inputTokens = estimateCompiledChatGptWebInputTokens(compiled, parsed.modelId, options?.multipartTransactionId);
-      if (options?.messageLimits && inputTokens < multipartTokenBudget!) {
-        throw new ChatGptWebAdapterError(
-          "The required compaction context exceeds the reduced per-message budget. Reduce the required context before retrying.",
-          { status: 400, errorType: "invalid_request_error", code: "context_length_exceeded", retryable: false },
-        );
-      }
       throw new ChatGptWebAdapterError(
         `ChatGPT Web compaction still requires ${inputTokens.toLocaleString("en-US")} input tokens after other history was trimmed; the required system context, ${checkpointIndex >= 0 ? "cumulative checkpoint, and " : ""}final compaction instruction cannot fit below the ${multipartTokenBudget!.toLocaleString("en-US")}-token ${compiled.multipart.parts.length === 2 ? "two-part" : compiled.multipart.parts.length === 6 ? "six-part" : `${compiled.multipart.parts.length}-part`} ceiling. Reduce the required context before retrying.`,
+        { status: 400, errorType: "invalid_request_error", code: "context_length_exceeded", retryable: false },
+      );
+    }
+    if (!compiled) {
+      const partCount = multipartParts ?? 0;
+      const partLabel = partCount === 2 ? "two-part" : partCount === 6 ? "six-part" : `${partCount}-part`;
+      throw new ChatGptWebAdapterError(
+        `The required system context, ${checkpointIndex >= 0 ? "cumulative checkpoint, and " : ""}final compaction instruction cannot fit within the available per-message Bigger Context limits after other history was trimmed. The ${multipartTokenBudget!.toLocaleString("en-US")}-token ${partLabel} ceiling is the aggregate model limit. Reduce the required context before retrying.`,
         { status: 400, errorType: "invalid_request_error", code: "context_length_exceeded", retryable: false },
       );
     }
@@ -946,5 +1296,5 @@ export function compileChatGptWebPrompt(
     );
   }
   const trimmedCompactionMessages = initialMessageCount - sourceMessages.length;
-  return trimmedCompactionMessages > 0 ? { ...compiled, trimmedCompactionMessages } : compiled;
+  return trimmedCompactionMessages > 0 ? { ...compiled!, trimmedCompactionMessages } : compiled!;
 }

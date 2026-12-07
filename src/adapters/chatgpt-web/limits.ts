@@ -1,22 +1,25 @@
-import { createHash } from "node:crypto";
 import type { Locator, Page } from "playwright-core";
 import { parseChatGptModelAnnouncement, readChatGptModelAnnouncements } from "../../chatgpt-ui/model-picker";
 
 export type ChatGptLimitsPlan = "pro_100" | "pro_200" | "unsupported";
 export type ChatGptUsageModel = "gpt-6-pro" | "gpt-5.6-pro" | "pro-unknown" | "other";
 
+export interface ChatGptUsageAccount {
+  accountKey: string;
+  planType: string;
+  personal: boolean;
+  needsAttention: boolean;
+}
+
+export type ChatGptMessageLimitAccount = Pick<ChatGptUsageAccount, "accountKey" | "planType" | "personal">;
+
 /** ChatGPT uses distinct account plan codes for Pro and Pro Light, independent of UI labels. */
 export function supportsChatGptUsageTracking(account: { personal: boolean; planType: string }): boolean {
   return account.personal && ["pro", "prolite"].includes(account.planType);
 }
 
-/** Only stable account identity leaves the page; never export session credentials. */
-export async function readChatGptUsageAccount(page: Page): Promise<{
-  accountKey: string;
-  planType: string;
-  personal: boolean;
-  needsAttention: boolean;
-}> {
+/** Hash the authenticated account identity in-page before returning any account scope. */
+export async function readChatGptUsageAccount(page: Page): Promise<ChatGptUsageAccount> {
   if (new URL(page.url()).origin !== "https://chatgpt.com") {
     throw new Error("Open ChatGPT and sign in before setting up Limits.");
   }
@@ -34,23 +37,34 @@ export async function readChatGptUsageAccount(page: Page): Promise<{
         || Date.parse(session.expires) <= Date.now()))) {
       throw new Error("The ChatGPT session has expired. Sign in again before setting up Limits.");
     }
-    // Deliberately copy only these fields from the session response.
+    const userId = session?.user?.id;
+    const accountId = session?.account?.id;
+    const planType = session?.account?.planType;
+    const structure = session?.account?.structure;
+    if ([userId, accountId, planType, structure]
+      .some(value => typeof value !== "string" || !value || value.length > 256)) {
+      throw new Error("Limits could not identify the current ChatGPT account. Sign in and retry.");
+    }
+    const digest = await globalThis.crypto.subtle.digest(
+      "SHA-256", new TextEncoder().encode(`${userId}\0${accountId}`),
+    );
+    const accountKey = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
     return {
-      userId: session?.user?.id,
-      accountId: session?.account?.id,
-      planType: session?.account?.planType,
-      structure: session?.account?.structure,
+      accountKey,
+      planType,
+      personal: structure === "personal",
       needsAttention: session?.account?.isDelinquent === true,
     };
   });
-  if ([identity.userId, identity.accountId, identity.planType, identity.structure]
-    .some(value => typeof value !== "string" || !value || value.length > 256)) {
+  if (!/^[a-f0-9]{64}$/.test(identity.accountKey)
+    || typeof identity.planType !== "string" || !identity.planType || identity.planType.length > 256
+    || typeof identity.personal !== "boolean" || typeof identity.needsAttention !== "boolean") {
     throw new Error("Limits could not identify the current ChatGPT account. Sign in and retry.");
   }
   return {
-    accountKey: createHash("sha256").update(`${identity.userId}\0${identity.accountId}`).digest("hex"),
+    accountKey: identity.accountKey,
     planType: identity.planType,
-    personal: identity.structure === "personal",
+    personal: identity.personal,
     needsAttention: identity.needsAttention,
   };
 }

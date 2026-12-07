@@ -23,6 +23,24 @@ export interface ChatGptWebModelMode {
   localTools: boolean;
 }
 
+export interface ChatGptWebSendMode {
+  effort: ChatGptWebModelMode["effort"];
+  modelFamily?: ChatGptWebModelFamily;
+}
+
+export function isChatGptWebEffort(value: unknown): value is ChatGptWebSendMode["effort"] {
+  return value === "low" || value === "medium" || value === "high" || value === "xhigh" || value === "max";
+}
+
+export function resolveChatGptWebStagingFamily(
+  family: ChatGptWebModelFamily | undefined,
+  finalEffort: ChatGptWebSendMode["effort"],
+  stagingEffort: ChatGptWebSendMode["effort"],
+): ChatGptWebModelFamily | undefined {
+  // GPT-6 Pro stages at lower efforts use GPT-5.6 Sol.
+  return family === "6" && finalEffort === "max" && stagingEffort !== "max" ? "5.6" : family;
+}
+
 /** GPT-6.2 Sol has no Pro position. The Pro position in Latest selects GPT-6. */
 export function chatGptWebStagingEfforts(
   modelId: string, capabilities: ChatGptWebCapabilities, family?: ChatGptWebModelFamily,

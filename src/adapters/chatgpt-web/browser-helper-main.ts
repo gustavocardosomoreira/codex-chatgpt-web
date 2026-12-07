@@ -4,7 +4,8 @@ import { stdin, stderr, stdout } from "node:process";
 import type { CodexProviderConfig } from "../../types";
 import { ChatGptBrowserWorker, closeChatGptBrowserWorkers, type BrowserTurn } from "./browser-worker";
 import { ChatGptCompactionHandoffAccepted, ChatGptWebAdapterError } from "./adapter-error";
-import type { ChatGptWebCapabilities } from "./model";
+import { isChatGptWebEffort, type ChatGptWebCapabilities } from "./model";
+import type { ChatGptMessageLimitAccount } from "./limits";
 import { createProcessLineWriter } from "./process-line-writer";
 import { createBrowserHelperPromptSelection } from "./browser-helper-prompt-selection";
 import { isChatGptWebMultipartPartCount, type CompiledChatGptWebPrompt } from "./prompt";
@@ -34,6 +35,7 @@ interface RunMessage {
     retainConversation?: boolean;
     requireRetainedConversation?: boolean;
     conversationKey?: string;
+    resolveMessageLimitScope?: boolean;
     recoveryRetry?: true;
     compaction?: boolean;
     captureLunaCheckpoint?: boolean;
@@ -178,6 +180,10 @@ async function run(message: RunMessage): Promise<void> {
     && typeof message.turn.requireRetainedConversation !== "boolean") {
     throw new Error("Browser helper retained-conversation requirement is invalid");
   }
+  if (message.turn.resolveMessageLimitScope !== undefined
+    && typeof message.turn.resolveMessageLimitScope !== "boolean") {
+    throw new Error("Browser helper message-limit scope flag is invalid");
+  }
   if (message.turn.conversationKey !== undefined && !/^[a-f0-9]{64}$/.test(message.turn.conversationKey)) {
     throw new Error("Browser helper conversation key is invalid");
   }
@@ -236,6 +242,7 @@ async function run(message: RunMessage): Promise<void> {
     ...(message.turn.retainConversation ? { retainConversation: true } : {}),
     ...(message.turn.requireRetainedConversation ? { requireRetainedConversation: true } : {}),
     ...(message.turn.conversationKey ? { conversationKey: message.turn.conversationKey } : {}),
+    ...(message.turn.resolveMessageLimitScope ? { resolveMessageLimitScope: true } : {}),
     ...(message.turn.recoveryRetry ? { recoveryRetry: true } : {}),
     abortSignal: abortController.signal,
     ...(message.turn.compaction ? { compaction: true } : {}),
@@ -272,8 +279,11 @@ async function run(message: RunMessage): Promise<void> {
     } : {}),
     onHeartbeat: () => writeProtocol({ type: "event", id: message.id, event: "heartbeat" }),
     onGenerationProgress: () => writeProtocol({ type: "event", id: message.id, event: "generation_progress" }),
-    onPreparedSelected: (reused, transactionId) => {
-      if (!writeProtocol({ type: "event", id: message.id, event: "prepared_selected", reused, transactionId })) {
+    onPreparedSelected: (reused, transactionId, account) => {
+      if (!writeProtocol({
+        type: "event", id: message.id, event: "prepared_selected", reused, transactionId,
+        ...(account ? { account: account satisfies ChatGptMessageLimitAccount } : {}),
+      })) {
         throw new Error("Browser helper could not request prompt selection");
       }
       return promptSelection.wait().then(() => undefined);
@@ -335,6 +345,7 @@ async function run(message: RunMessage): Promise<void> {
         inputRejected: error.inputRejected,
         ...(error.retainedConversationPreserved ? { retainedConversationPreserved: true } : {}),
         ...(error.rejectedMessageSize ? { rejectedMessageSize: error.rejectedMessageSize } : {}),
+        ...(error.rejectedMessageScope ? { rejectedMessageScope: error.rejectedMessageScope } : {}),
       } : {}),
     });
   } finally {
@@ -438,7 +449,8 @@ input.on("line", line => {
       if (!multipart || !Array.isArray(multipart.parts)
         || !isChatGptWebMultipartPartCount(multipart.parts.length)
         || multipart.parts.some(part => typeof part !== "string")
-        || typeof multipart.commit !== "string") {
+        || typeof multipart.commit !== "string"
+        || (multipart.stagingEffort !== undefined && !isChatGptWebEffort(multipart.stagingEffort))) {
         writeProtocol({ type: "error", id: message.id, message: "Browser helper multipart prompt is invalid" });
         abortControllers.get(message.id)?.abort();
         return;
@@ -551,4 +563,7 @@ process.once("SIGTERM", () => {
 });
 
 // Advertise the optional frames this helper understands so the daemon can negotiate them explicitly.
-writeProtocol({ type: "ready", features: ["progress", "tool-boundary-ack", "completion-fence", "multipart-stage-ack", "skill-attachments"] });
+writeProtocol({
+  type: "ready",
+  features: ["progress", "tool-boundary-ack", "completion-fence", "multipart-stage-ack", "skill-attachments", "message-limit-staging-mode"],
+});
