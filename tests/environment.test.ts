@@ -1308,6 +1308,18 @@ describe("trusted Codex task environment continuity", () => {
     expect(new ChatGptThreadEnvironmentStore(state, Date.now, codexHome).resolve(request)).toEqual(expected);
   });
 
+  test("Full Access thread metadata can retain an additional workspace without overriding rollout roots", () => {
+    const { codexHome, request } = resumedRootFixture();
+    const body = request._rawBody as { client_metadata: Record<string, string> };
+    const metadata = JSON.parse(body.client_metadata["x-codex-turn-metadata"]!) as Record<string, unknown>;
+    const auxiliary = join(codexHome, "second-project");
+    metadata.workspaces = { [root]: {}, [auxiliary]: {} };
+    body.client_metadata["x-codex-turn-metadata"] = JSON.stringify(metadata);
+
+    expect(new ChatGptThreadEnvironmentStore(undefined, Date.now, codexHome).resolve(request))
+      .toMatchObject({ cwd: root, roots: [root], writableRoots: [root] });
+  });
+
   test("worktree context cannot replace native cwd, project roots, lineage, or the current turn", () => {
     for (const conflict of ["cwd", "roots", "parent", "turn", "missing-roots", "malformed-roots", "restricted-profile", "split-policy"] as const) {
       const fixture = worktreeRolloutFixture();

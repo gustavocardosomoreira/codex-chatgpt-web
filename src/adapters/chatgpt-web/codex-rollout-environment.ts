@@ -748,7 +748,6 @@ function renderFilesystemProfile(value: unknown, roots: string[]): string | unde
 function validateMetadataConsistency(
   lineage: RolloutIdentity,
   environment: ChatGptTurnEnvironment,
-  workspaceRootsDeclared: boolean,
 ): void {
   // Request sandbox/workspace fields are diagnostic only. They narrow a rollout-derived authority
   // here and never create or expand it.
@@ -762,11 +761,13 @@ function validateMetadataConsistency(
     && !lineage.workspaceRoots.some(root => contains(root, environment.cwd))) {
     throw new Error(`ChatGPT Web ${owner} workspace metadata does not contain its Codex rollout cwd`);
   }
-  if ((workspaceRootsDeclared || environment.sandboxPolicy.type !== "dangerFullAccess")
+  // Under Full Access, workspace roots are context only. ChatGPT metadata can
+  // retain an additional project from the thread while the current rollout
+  // declares a narrower set; cwd ownership is checked above and no permission
+  // is granted by these metadata roots.
+  if (environment.sandboxPolicy.type !== "dangerFullAccess"
     && lineage.workspaceRoots.some(root => (
       !environment.roots.some(rolloutRoot => contains(rolloutRoot, root) || contains(root, rolloutRoot))
-      && !(environment.sandboxPolicy.type === "dangerFullAccess"
-        && pathIdentity(root) === pathIdentity(environment.cwd))
     ))) {
     throw new Error(`ChatGPT Web ${owner} workspace metadata conflicts with its Codex rollout roots`);
   }
@@ -830,7 +831,7 @@ export function resolveCurrentCodexRolloutEnvironment(options: {
       }
       const environment = environmentFromTurnContext(latest, latest.turn_id as string, tools, runtimeWorkspaceRoots);
       const workspaceRootsDeclared = latest.workspace_roots !== undefined || runtimeWorkspaceRoots !== undefined;
-      validateMetadataConsistency(lineage, environment, workspaceRootsDeclared);
+      validateMetadataConsistency(lineage, environment);
       if (options.historicalEnvironmentMessages) {
         verifyHistoricalEnvironmentMessages(fd, size, turnId, options.historicalEnvironmentMessages);
       }
