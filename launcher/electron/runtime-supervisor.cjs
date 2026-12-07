@@ -326,6 +326,7 @@ function validateConfig(config, descriptorPath, platform = process.platform, lau
 class RuntimeSupervisor {
   constructor({
     app,
+    releaseVersion,
     logger,
     sourceRoot,
     installedRuntimeRoot,
@@ -339,6 +340,7 @@ class RuntimeSupervisor {
     resolveProxy,
   }) {
     this.app = app;
+    this.releaseVersion = releaseVersion;
     this.logger = logger;
     this.sourceRoot = sourceRoot;
     this.installedRuntimeRoot = installedRuntimeRoot;
@@ -1263,7 +1265,8 @@ class RuntimeSupervisor {
       this.clearState();
       return { status: "ready", daemonPid: null, tunnelPid: null };
     }
-    if (!tunnelOnly && config.releaseVersion !== this.app.getVersion()) {
+    const currentVersion = tunnelOnly ? undefined : (this.releaseVersion ?? this.app.getVersion());
+    if (!tunnelOnly && config.releaseVersion !== currentVersion) {
       const ownershipState = this.readState();
       if ((!tunnelOnly && await this.proxyHealth(config)) || runtimeOwnershipMayBeLive(ownershipState)) {
         try {
@@ -1281,7 +1284,7 @@ class RuntimeSupervisor {
           return { status: "external", detail };
         }
       }
-      const detail = `Config requires ${config.releaseVersion}; launcher is ${this.app.getVersion()}`;
+      const detail = `Config requires ${config.releaseVersion}; launcher is ${currentVersion}`;
       this.writeState("needs-setup", detail);
       this.logger.warn("runtime.setup_required", { detail });
       return { status: "needs-setup", detail };

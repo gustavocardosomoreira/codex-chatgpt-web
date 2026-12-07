@@ -558,6 +558,16 @@ test("launcher update transaction leaves current and externally owned runtimes u
   assert.equal(external.invocation(), undefined);
 });
 
+test("fork revisions can migrate managed runtimes from the local 6.2.2 and 6.2.3 builds", async () => {
+  for (const installed of ["6.2.2", "6.2.3"]) {
+    const fixture = hostFor({ mode: "browser-only", browserHost: "launcher", releaseVersion: installed });
+    fixture.host.releaseVersion = "6.2.1.1";
+    const result = await fixture.host.upgradeManagedRuntime();
+    assert.equal(result.updated, true);
+    assert.equal(result.toVersion, "6.2.1.1");
+  }
+});
+
 test("an older launcher cannot automatically replace a newer managed runtime (#867)", async () => {
   for (const browserInteractionMode of ["automatic", "manual"]) {
     for (const [installed, launcher] of [["6.1.11", "6.1.9"], ["6.1.12", "6.1.12-rc.1"]]) {

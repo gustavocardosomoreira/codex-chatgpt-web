@@ -167,6 +167,7 @@ function parseBridgeRouteResult(stdout, { expectedActive, requireInstalled = fal
 class RuntimeHost {
   constructor({
     app,
+    releaseVersion,
     logger,
     sourceRoot,
     installedRuntimeRoot,
@@ -182,6 +183,7 @@ class RuntimeHost {
     getBrowserInteractionMode = () => "automatic",
   }) {
     this.app = app;
+    this.releaseVersion = releaseVersion;
     this.logger = logger;
     this.sourceRoot = sourceRoot;
     this.installedRuntimeRoot = installedRuntimeRoot;
@@ -1369,7 +1371,7 @@ class RuntimeHost {
     this.assertProductionProfile("Managed Codex runtime upgrade");
     if (this.currentOperation()) throw new Error(`Another launcher operation is active: ${this.currentOperation()}`);
     const existing = this.runtimeConfigSnapshot();
-    const currentVersion = this.app.getVersion();
+    const currentVersion = this.releaseVersion ?? this.app.getVersion();
     const connectorMigrationRequired = existing.mode === "full"
       && isLegacyConnectorName(validateConnectorName(existing.config?.appName));
     const interactionMode = existing.config?.browserInteractionMode ?? "automatic";
@@ -1396,7 +1398,10 @@ class RuntimeHost {
         && !tunnelProfileMigrationRequired)) {
       return { updated: false };
     }
-    if (compareVersions(currentVersion, existing.config.releaseVersion) < 0) {
+    // The fork previously used upstream-style versions for these two local builds.
+    const migratingLegacyFork = currentVersion.startsWith("6.2.1.")
+      && ["6.2.2", "6.2.3"].includes(existing.config.releaseVersion);
+    if (!migratingLegacyFork && compareVersions(currentVersion, existing.config.releaseVersion) < 0) {
       throw new Error(
         `This launcher is version ${currentVersion}, but a newer runtime ${existing.config.releaseVersion} is already installed. `
         + `Open Codex Web GPT ${existing.config.releaseVersion} or newer to continue.`,

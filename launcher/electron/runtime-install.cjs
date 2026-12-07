@@ -186,6 +186,7 @@ function validateRuntimeBundle(runtimeRoot, identity) {
 async function waitForPackagedRuntimeSource({
   app,
   resourcesPath,
+  version,
   timeoutMs = DEFAULT_SOURCE_WAIT_TIMEOUT_MS,
   intervalMs = DEFAULT_SOURCE_WAIT_INTERVAL_MS,
 }) {
@@ -195,7 +196,7 @@ async function waitForPackagedRuntimeSource({
   }
   const source = path.join(resourcesPath, "runtime");
   const identity = {
-    version: app.getVersion(),
+    version: version ?? app.getVersion(),
     platform: process.platform,
     arch: process.arch,
   };
@@ -215,10 +216,10 @@ async function waitForPackagedRuntimeSource({
   throw new Error(`Packaged runtime did not fully materialize within ${timeoutMs}ms: ${detail}`);
 }
 
-function ensurePackagedRuntime({ app, coreHome, resourcesPath }) {
+function ensurePackagedRuntime({ app, coreHome, resourcesPath, version }) {
   if (!app.isPackaged) return null;
   const identity = {
-    version: app.getVersion(),
+    version: version ?? app.getVersion(),
     platform: process.platform,
     arch: process.arch,
   };

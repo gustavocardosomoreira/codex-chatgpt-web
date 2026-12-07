@@ -7,6 +7,7 @@ const { requireLibnotifySymbol } = require("./prepare-linux-appimage-tools.cjs")
 
 const root = path.resolve(__dirname, "..");
 const launcherManifest = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
+const { version: packageVersion, releaseVersion } = launcherManifest;
 const executable = "node";
 const electronBuilderCli = require.resolve("electron-builder/out/cli/cli.js", { paths: [root] });
 const requested = process.argv[2];
@@ -35,7 +36,11 @@ const builderArgs = [
   target,
   "--publish",
   "never",
+  `--config.artifactName=${launcherManifest.build.artifactName.replace("${version}", releaseVersion)}`,
 ];
+if (target === "--win") {
+  builderArgs.push(`--config.buildNumber=${releaseVersion.slice(packageVersion.length + 1)}`);
+}
 if (target === "--mac" && !env.CSC_LINK && !env.CSC_NAME) {
   builderArgs.push("--config.mac.identity=-");
 }
@@ -45,7 +50,7 @@ if (target === "--linux" && !["x64", "arm64"].includes(process.arch)) {
 
 const runtimePlatform = target === "--mac" ? "darwin" : target === "--win" ? "win32" : "linux";
 validateRuntimeBundle(path.join(root, "build", "runtime"), {
-  version: launcherManifest.version,
+  version: releaseVersion,
   platform: runtimePlatform,
   arch: process.arch,
 });
@@ -94,7 +99,7 @@ function verifySignedMacArchive() {
     const appBundle = path.join(verificationRoot, `${launcherManifest.build.productName}.app`);
     runChecked("codesign", ["--verify", "--deep", "--strict", appBundle]);
     validateRuntimeBundle(path.join(appBundle, "Contents", "Resources", "runtime"), {
-      version: launcherManifest.version,
+      version: releaseVersion,
       platform: "darwin",
       arch: process.arch,
     });
@@ -106,7 +111,7 @@ function verifySignedMacArchive() {
 function verifyWindowsPackage() {
   const unpacked = path.join(staging, "win-unpacked");
   validateRuntimeBundle(path.join(unpacked, "resources", "runtime"), {
-    version: launcherManifest.version,
+    version: releaseVersion,
     platform: "win32",
     arch: process.arch,
   });

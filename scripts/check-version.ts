@@ -9,7 +9,23 @@ const packageJson = JSON.parse(readFileSync(resolve(root, "package.json"), "utf8
   engines?: Record<string, string>;
 };
 const packageVersion = packageJson.version;
-if (!packageVersion) throw new Error("package.json has no version");
+const launcher = JSON.parse(readFileSync(resolve(root, "launcher/package.json"), "utf8")) as {
+  version?: string;
+  releaseVersion?: string;
+  releaseRepository?: string;
+};
+const { releaseVersion, releaseRepository } = launcher;
+const revision = /^([0-9]+[.][0-9]+[.][0-9]+)[.]([1-9][0-9]*)$/.exec(releaseVersion ?? "");
+if (!releaseVersion || !revision || revision[1] !== packageVersion
+  || releaseVersion.split(".").some(part => Number(part) > 65535)) {
+  throw new Error("The release version must be the upstream package version plus a Windows-compatible revision");
+}
+if (launcher.version !== packageVersion) {
+  throw new Error(`launcher/package.json package version is not synchronized to ${packageVersion}`);
+}
+if (!releaseRepository || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(releaseRepository)) {
+  throw new Error("launcher/package.json must specify the GitHub release repository");
+}
 const packageManagerMatch = /^bun@(\d+\.\d+\.\d+)$/.exec(packageJson.packageManager ?? "");
 if (!packageManagerMatch) throw new Error("package.json must pin an exact Bun packageManager version");
 const bunVersion = packageManagerMatch[1];
@@ -19,9 +35,12 @@ if (packageJson.devDependencies?.["@types/bun"] !== bunVersion) {
 }
 if (packageJson.engines?.bun !== bunVersion) throw new Error(`engines.bun is not synchronized to ${bunVersion}`);
 const expected = [
-  ["src/version.ts", `export const VERSION = ${JSON.stringify(packageVersion)};`],
+  ["src/version.ts", `export const VERSION = ${JSON.stringify(releaseVersion)};`],
   ["src/adapters/chatgpt-web/mcp-server.ts", "version: VERSION"],
-  ["scripts/install.sh", `VERSION=\"\${CODEX_CHATGPT_WEB_VERSION:-${packageVersion}}\"`],
+  ["scripts/install.sh", `VERSION=\"\${CODEX_CHATGPT_WEB_VERSION:-${releaseVersion}}\"`],
+  ["scripts/install.sh", `CODEX_CHATGPT_WEB_REPOSITORY:-${releaseRepository}`],
+  ["scripts/install-launcher.sh", `CODEX_WEB_GPT_REPOSITORY:-${releaseRepository}`],
+  ["scripts/install-launcher.ps1", `else { "${releaseRepository}" }`],
   ["README.md", `requires Bun ${bunVersion}.`],
   ["README.zh-CN.md", `Bun ${bunVersion}`],
   ["scripts/install.sh", `Bun-${bunVersion}.md`],
@@ -33,13 +52,13 @@ const expected = [
   [".github/workflows/release.yml", `-Version ${bunVersion}`],
 ] as const;
 for (const [path, needle] of expected) {
-  if (!readFileSync(resolve(root, path), "utf8").includes(needle)) throw new Error(`${path} is not synchronized to ${packageVersion}`);
+  if (!readFileSync(resolve(root, path), "utf8").includes(needle)) throw new Error(`${path} is not synchronized to release ${releaseVersion}`);
 }
 for (const path of ["README.md", "README.zh-CN.md", "README.ja.md", "README.ko.md"]) {
   const readme = readFileSync(resolve(root, path), "utf8");
   for (const target of ["win-x64.exe", "mac-arm64.dmg", "mac-x64.dmg", "linux-x64.AppImage"]) {
-    const download = `/releases/download/v${packageVersion}/codex-web-gpt-${packageVersion}-${target}`;
-    if (!readme.includes(download)) throw new Error(`${path} download for ${target} is not synchronized to ${packageVersion}`);
+    const download = `https://github.com/${releaseRepository}/releases/download/v${releaseVersion}/codex-web-gpt-${releaseVersion}-${target}`;
+    if (!readme.includes(download)) throw new Error(`${path} download for ${target} is not synchronized to ${releaseVersion}`);
   }
 }
 const releaseWorkflow = readFileSync(resolve(root, ".github/workflows/release.yml"), "utf8");
@@ -51,6 +70,4 @@ for (const arch of ["amd64", "arm64"]) {
 if (releaseWorkflow.split(`bun-version: ${bunVersion}`).length - 1 !== 2) {
   throw new Error(`release.yml must pin Bun ${bunVersion} in both jobs`);
 }
-const launcherVersion = (JSON.parse(readFileSync(resolve(root, "launcher/package.json"), "utf8")) as { version?: string }).version;
-if (launcherVersion !== packageVersion) throw new Error(`launcher/package.json is not synchronized to ${packageVersion}`);
-process.stdout.write(`VERSION_SYNC_OK ${packageVersion} bun@${bunVersion}\n`);
+process.stdout.write(`VERSION_SYNC_OK ${releaseVersion} bun@${bunVersion}\n`);

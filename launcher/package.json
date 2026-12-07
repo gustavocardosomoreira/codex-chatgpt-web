@@ -1,6 +1,8 @@
 {
   "name": "codex-web-gpt-launcher",
-  "version": "6.2.3",
+  "version": "6.2.1",
+  "releaseVersion": "6.2.1.1",
+  "releaseRepository": "gustavocardosomoreira/codex-chatgpt-web",
   "private": true,
   "description": "Desktop control center for Codex ChatGPT Web",
   "author": "miuuyy",

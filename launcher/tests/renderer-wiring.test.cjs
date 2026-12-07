@@ -688,7 +688,7 @@ test("fresh-conversation snapshot uses runtime configuration and mode switching 
     LAUNCHER_PROFILE: { kind: "production", codexHome: "/fixture/codex" }, CORE_HOME: "/fixture/core",
     launcherUserData: "/fixture/launcher", logger: { recent: () => [] },
     GITHUB_URL: "", X_URL: "", CONNECTORS_URL: "", TUNNELS_URL: "", KEYS_URL: "",
-    process: { platform: "darwin" }, app: { isPackaged: false, getVersion: () => "test" },
+    process: { platform: "darwin" }, app: { isPackaged: false }, RELEASE_VERSION: "6.2.1.1",
     smokePassedThisSession: false, smokePassedForCurrentVersion: () => false, lastOperation: null, updateController: null,
   };
   vm.runInNewContext(electronMain.slice(electronMain.indexOf("function syncBrowserPreferences("), electronMain.indexOf("function registerIpc(")) +
@@ -697,6 +697,7 @@ test("fresh-conversation snapshot uses runtime configuration and mode switching 
     electronMain.slice(electronMain.indexOf('handle("launcher:browser-interaction-mode",'),
     electronMain.indexOf('handle("launcher:set-preference",')), sandbox);
   const snapshot = handlers.get("launcher:snapshot");
+  assert.equal((await snapshot()).version, "6.2.1.1");
   assert.equal((await snapshot()).state.experimentalFreshConversationPerTurn, true);
   assert.equal(state.experimentalFreshConversationPerTurn, true, "snapshot synchronizes a CLI configuration change");
   const changeMode = handlers.get("launcher:browser-interaction-mode");

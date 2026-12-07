@@ -5,7 +5,7 @@ const path = require("node:path");
 const { spawn, spawnSync } = require("node:child_process");
 const { pipeline } = require("node:stream/promises");
 
-const REPOSITORY = "miuuyy/codex-chatgpt-web";
+const { releaseRepository: REPOSITORY } = require("../package.json");
 const RELEASE_API_URL = `https://api.github.com/repos/${REPOSITORY}/releases/latest`;
 const USER_AGENT = "codex-web-gpt-launcher-updater";
 const MAX_REDIRECTS = 5;
@@ -14,13 +14,14 @@ const MAX_REDIRECTS = 5;
 const UPDATE_CHECK_RETRY_DELAYS_MS = [60_000, 5 * 60_000, 30 * 60_000];
 
 function parseVersion(value) {
-  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/.exec(String(value || "").trim());
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?$/.exec(String(value || "").trim());
   if (!match) return null;
   return {
     major: Number(match[1]),
     minor: Number(match[2]),
     patch: Number(match[3]),
-    prerelease: match[4] || null,
+    revision: Number(match[4] || 0),
+    prerelease: match[5] || null,
   };
 }
 
@@ -28,7 +29,7 @@ function compareVersions(left, right) {
   const a = parseVersion(left);
   const b = parseVersion(right);
   if (!a || !b) throw new Error(`Invalid release version comparison: ${left} / ${right}`);
-  for (const key of ["major", "minor", "patch"]) {
+  for (const key of ["major", "minor", "patch", "revision"]) {
     if (a[key] !== b[key]) return a[key] > b[key] ? 1 : -1;
   }
   if (a.prerelease === b.prerelease) return 0;

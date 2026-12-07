@@ -72,7 +72,7 @@ test("release installers resolve checksummed native launcher assets", () => {
   assert.match(packager, /codesign[\s\S]*--verify[\s\S]*--deep[\s\S]*--strict/);
   assert.match(packager, /validateRuntimeBundle/);
   assert.match(packager, /const runtimePlatform = target === "--mac" \? "darwin" : target === "--win" \? "win32" : "linux";/);
-  assert.match(packager, /validateRuntimeBundle\(path\.join\(root, "build", "runtime"\), \{\s*version: launcherManifest\.version,\s*platform: runtimePlatform,\s*arch: process\.arch,\s*\}\);/);
+  assert.match(packager, /validateRuntimeBundle\(path\.join\(root, "build", "runtime"\), \{\s*version: releaseVersion,\s*platform: runtimePlatform,\s*arch: process\.arch,\s*\}\);/);
   assert.ok(
     packager.indexOf('platform: runtimePlatform') < packager.indexOf("const result = spawnSync(executable"),
     "the source runtime must be validated before electron-builder starts",

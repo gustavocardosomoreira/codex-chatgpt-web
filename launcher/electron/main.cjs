@@ -50,6 +50,8 @@ const {
   trackWindowState,
 } = require("./window-state.cjs");
 
+const { releaseVersion: RELEASE_VERSION, releaseRepository } = require("../package.json");
+
 const isDev = Boolean(process.env.VITE_DEV_SERVER_URL);
 const SOURCE_ROOT = path.resolve(__dirname, "../..");
 const LAUNCHER_PROFILE = resolveLauncherProfile({ appData: app.getPath("appData") });
@@ -59,7 +61,7 @@ const BROWSER_DESCRIPTOR_PATH = path.join(CORE_HOME, "runtime", "launcher-browse
 const BROWSER_HELPER_PATH = app.isPackaged
   ? path.join(process.resourcesPath, "runtime", "app", "browser-helper.cjs")
   : path.join(SOURCE_ROOT, ".launcher-runtime", "browser-helper.cjs");
-const GITHUB_URL = "https://github.com/miuuyy/codex-chatgpt-web";
+const GITHUB_URL = `https://github.com/${releaseRepository}`;
 const X_URL = "https://x.com/miu21590";
 const CONNECTORS_URL = "https://chatgpt.com/#settings/Plugins";
 const TUNNELS_URL = "https://platform.openai.com/settings/organization/tunnels";
@@ -520,7 +522,7 @@ function validateBounds(value) {
 }
 
 function smokePassedForCurrentVersion(state) {
-  return state.browserSmokePassed === true && state.browserSmokeVersion === app.getVersion();
+  return state.browserSmokePassed === true && state.browserSmokeVersion === RELEASE_VERSION;
 }
 
 function syncBrowserPreferences(stateStore, config) {
@@ -610,7 +612,7 @@ function registerIpc({ logger, stateStore }) {
     urls: { github: GITHUB_URL, x: X_URL, connectors: CONNECTORS_URL, tunnels: TUNNELS_URL, keys: KEYS_URL },
     platform: process.platform,
     packaged: app.isPackaged,
-    version: app.getVersion(),
+    version: RELEASE_VERSION,
     smokePassed: smokePassedThisSession || smokePassedForCurrentVersion(stateStore.read()),
     operation: lastOperation,
     update: updateController?.getState() ?? { status: "disabled" },
@@ -696,7 +698,7 @@ function registerIpc({ logger, stateStore }) {
       throw new Error("Browser smoke testing is disabled in Zero Risk mode");
     }
     const result = await browserHost.smokeTest();
-    stateStore.update({ browserSmokePassed: true, browserSmokeVersion: app.getVersion() });
+    stateStore.update({ browserSmokePassed: true, browserSmokeVersion: RELEASE_VERSION });
     smokePassedThisSession = true;
     return result;
   });
@@ -1150,7 +1152,7 @@ async function start() {
   app.on("second-instance", () => showMainWindow());
   app.on("activate", () => showMainWindow());
 
-  await waitForPackagedRuntimeSource({ app, resourcesPath: process.resourcesPath });
+  await waitForPackagedRuntimeSource({ app, version: RELEASE_VERSION, resourcesPath: process.resourcesPath });
   let installedRuntimeRoot = null;
   let runtimeRootResolved = false;
   const runtimeRootProvider = () => {
@@ -1159,6 +1161,7 @@ async function start() {
     if (!runtimeRootResolved || packagedRuntimeWasRemoved) {
       installedRuntimeRoot = ensurePackagedRuntime({
         app,
+        version: RELEASE_VERSION,
         coreHome: CORE_HOME,
         resourcesPath: process.resourcesPath,
       });
@@ -1231,6 +1234,7 @@ async function start() {
   }).start();
   runtimeSupervisor = new RuntimeSupervisor({
     app,
+    releaseVersion: RELEASE_VERSION,
     logger,
     sourceRoot: SOURCE_ROOT,
     installedRuntimeRoot,
@@ -1248,6 +1252,7 @@ async function start() {
   });
   runtimeHost = new RuntimeHost({
     app,
+    releaseVersion: RELEASE_VERSION,
     logger,
     sourceRoot: SOURCE_ROOT,
     installedRuntimeRoot,
@@ -1286,7 +1291,7 @@ async function start() {
   await browserHost.ready();
   const updaterRuntimeRoot = runtimeRootProvider();
   updateController = createUpdateController({
-    currentVersion: app.getVersion(),
+    currentVersion: RELEASE_VERSION,
     platform: process.platform,
     arch: process.arch,
     packaged: app.isPackaged && !IS_DEV_PROFILE,
@@ -1324,7 +1329,7 @@ async function start() {
       windowsHide: true,
     });
     if (versionResult.error) throw versionResult.error;
-    if (versionResult.status !== 0 || versionResult.stdout.trim() !== app.getVersion()) {
+    if (versionResult.status !== 0 || versionResult.stdout.trim() !== RELEASE_VERSION) {
       throw new Error(
         `Installed launcher runtime is not executable`
         + ` (status=${versionResult.status ?? "unknown"}, stdout=${JSON.stringify(versionResult.stdout.trim())},`
@@ -1338,7 +1343,7 @@ async function start() {
     fs.mkdirSync(path.dirname(markerPath), { recursive: true });
     fs.writeFileSync(markerPath, `${JSON.stringify({
       ok: true,
-      version: app.getVersion(),
+      version: RELEASE_VERSION,
       platform: process.platform,
       packaged: app.isPackaged,
       runtimeVerified: true,

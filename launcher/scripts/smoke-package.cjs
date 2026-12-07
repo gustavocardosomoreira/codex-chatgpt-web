@@ -9,7 +9,7 @@ const artifactsDirectory = path.join(launcherRoot, "artifacts");
 const launcherManifest = JSON.parse(
   fs.readFileSync(path.join(launcherRoot, "package.json"), "utf8"),
 );
-const expectedVersion = launcherManifest.version;
+const expectedVersion = launcherManifest.releaseVersion;
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "codex-web-gpt-package-smoke-"));
 const markerPath = path.join(scratch, "ready.json");
 const coreHome = path.join(scratch, "core-home");

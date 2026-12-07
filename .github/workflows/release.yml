@@ -105,7 +105,8 @@ jobs:
           merge-multiple: true
       - name: Verify release tag matches package version
         run: |
-          expected="v$(jq -r .version package.json)"
+          expected="v$(jq -er .releaseVersion launcher/package.json)"
+          test "$GITHUB_REPOSITORY" = "$(jq -er .releaseRepository launcher/package.json)"
           test "$GITHUB_REF_NAME" = "$expected"
       - name: Add licenses and installers
         run: |
@@ -158,6 +159,13 @@ jobs:
         run: |
           mapfile -d '' release_files < <(find release-assets -type f -print0)
           test "${#release_files[@]}" -gt 0
+          release_notes="$(mktemp)"
+          awk -v version="${GITHUB_REF_NAME#v}" '
+            $0 == "## " version { active = 1; next }
+            /^## / && active { exit }
+            active { print }
+          ' CHANGELOG.md > "$release_notes"
+          test -s "$release_notes"
           release_flags=(--latest)
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then
             release_flags=(--prerelease --latest=false)
@@ -175,6 +183,7 @@ jobs:
               --clobber
             gh release edit "$GITHUB_REF_NAME" \
               --repo "$GITHUB_REPOSITORY" \
+              --notes-file "$release_notes" \
               --draft=false \
               "${release_flags[@]}"
           else
@@ -182,7 +191,7 @@ jobs:
               --repo "$GITHUB_REPOSITORY" \
               --title "$GITHUB_REF_NAME" \
               "${release_flags[@]}" \
-              --generate-notes
+              --notes-file "$release_notes"
           fi
 
           published_manifest="$(mktemp)"

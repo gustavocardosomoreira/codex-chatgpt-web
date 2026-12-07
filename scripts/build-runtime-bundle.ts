@@ -17,10 +17,12 @@ import { VERSION } from "../src/version";
 
 const root = resolve(import.meta.dir, "..");
 const packageJson = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as {
-  version?: string;
   packageManager?: string;
 };
-if (packageJson.version !== VERSION) throw new Error("package.json and runtime version are out of sync");
+const launcherManifest = JSON.parse(readFileSync(join(root, "launcher", "package.json"), "utf8")) as {
+  releaseVersion?: string;
+};
+if (launcherManifest.releaseVersion !== VERSION) throw new Error("Launcher and runtime release versions are out of sync");
 const packageManagerMatch = /^bun@(\d+\.\d+\.\d+)$/.exec(packageJson.packageManager ?? "");
 if (!packageManagerMatch) throw new Error("package.json must pin an exact Bun packageManager version");
 const expectedBunVersion = packageManagerMatch[1];
