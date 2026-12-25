@@ -2,6 +2,14 @@
 
 Fork releases use the upstream version followed by a revision number. For example, `6.2.1.2` is the second fork release based on upstream `6.2.1`. The package manifests use the three-component upstream version required by the packaging tooling.
 
+## 6.2.1.2
+
+### Codex setup
+
+- Recognize the ChatGPT Markdown composer in forms without the previous composer attribute. This fixes the capability inspection that could block Codex integration setup.
+- Keep the launcher and browser helper in agreement and recognize the Stop control in the same layout.
+- Add a browser regression test for the setup inspection using a reconstructed, local page.
+
 ## 6.2.1.1
 
 First fork release based on upstream [6.2.1](https://github.com/miuuyy/codex-chatgpt-web/releases/tag/v6.2.1). The GitHub release, launcher, CLI and downloads use `6.2.1.1`. The launcher checks for updates in this fork. The earlier local `6.2.2` and `6.2.3` builds can migrate their launcher-managed runtime to this release.
