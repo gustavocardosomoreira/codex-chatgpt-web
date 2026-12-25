@@ -290,7 +290,10 @@ test.skipIf(!process.env.CHATGPT_DOM_TEST_BROWSER)(`smoke handles a sliderless d
             +'<span role="slider" aria-hidden="true" aria-valuemin="0" aria-valuemax="4" aria-valuenow="2"></span></span></div></div>';
           control.textContent='5.6 Sol High';
         };
-        if (${scenario === "missing-family"}) document.querySelectorAll('[role=menuitemradio]')[1].remove();
+        if (${scenario === "missing-family"}) {
+          document.querySelectorAll('[role=menuitemradio]')[0].textContent = 'GPT-7';
+          document.querySelectorAll('[role=menuitemradio]')[1].remove();
+        }
         document.addEventListener('keydown',e=>{if(e.key==='Escape'){menu.hidden=true;control.setAttribute('aria-expanded','false');}});
       </script>`);
     expect(await page.locator('[role=slider]').count()).toBe(0);

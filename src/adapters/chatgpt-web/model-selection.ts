@@ -11,6 +11,56 @@ import { ChatGptWebAdapterError } from "./adapter-error";
 
 type EffortMenu = ChatGptEffortActivation;
 
+/** Smoke has no requested family. Discover a selectable row before choosing one. */
+async function findChatGptSmokeModel(
+  menu: EffortMenu,
+): Promise<ChatGptWebModelFamily | "latest"> {
+  await openChatGptModelRows(menu.menu);
+  await menu.menu.getByRole("menuitemradio").first().waitFor({ state: "visible", timeout: 5_000 }).catch(() => {});
+  const latest = menu.menu.getByRole("menuitemradio", { name: /^(?:Latest|最新|최신)$/i, exact: true });
+  let latestAvailable = false;
+  for (const family of ["5.6", "6.2", "6"] as const) {
+    const option = await chatGptModelOption(menu.menu, { version: family, name: "sol" });
+    if (await option.count() !== 1 || !await option.isVisible() || !await option.isEnabled()) continue;
+    if (await option.and(latest).count() === 1) {
+      latestAvailable = true;
+      continue;
+    }
+    return family;
+  }
+  if (latestAvailable) return "latest";
+  throw new ChatGptWebAdapterError(
+    "ChatGPT did not expose a supported model for the smoke test. No message was sent.",
+    { status: 400, errorType: "invalid_request_error", code: "model_version_unavailable", retryable: false },
+  );
+}
+
+/** Select a verified available family for the transport smoke test only. */
+export async function selectChatGptSmokeModel(
+  menu: EffortMenu,
+  activate: () => Promise<EffortMenu>,
+  close: () => Promise<void>,
+): Promise<ChatGptWebModelFamily> {
+  const candidate = await findChatGptSmokeModel(menu);
+  // The model list can hide the slider. Reopen the picker in its normal view.
+  await close();
+  const active = await activate();
+  const selected = await selectChatGptModelFamily(active, candidate === "latest" ? "6.2" : candidate, activate);
+  if (candidate !== "latest") return candidate;
+  // Latest can refer to different versions. Require the active header to identify it.
+  const evidence = await readChatGptModelPickerEvidence(selected.slider);
+  const versions = (evidence?.descriptions ?? []).flatMap(text => {
+    const parsed = parseChatGptModelAnnouncement(text);
+    return parsed ? [parsed.version] : [];
+  });
+  const version = versions[0];
+  if ((version === "6" || version === "6.2") && versions.every(item => item === version)) return version;
+  throw new ChatGptWebAdapterError(
+    "ChatGPT's Latest model could not be identified for the smoke test. No message was sent.",
+    { status: 400, errorType: "invalid_request_error", code: "model_version_unavailable", retryable: false },
+  );
+}
+
 function familyError(family: ChatGptWebModelFamily, cause?: unknown): ChatGptWebAdapterError {
   return new ChatGptWebAdapterError(
     `ChatGPT model ${family} could not be selected and verified. The pending message was not sent. Check the model in the browser; if ChatGPT uses an unsupported language, select English in Settings → General → Language and reload it.`,

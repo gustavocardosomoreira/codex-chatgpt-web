@@ -3,13 +3,13 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/gustavocardosomoreira/codex-chatgpt-web/releases/download/v6.2.1.2/codex-web-gpt-6.2.1.2-win-x64.exe"><img src="assets/readme/download-windows.svg" width="224" height="64" alt="Windows · x64"></a>&nbsp;
-  <a href="https://github.com/gustavocardosomoreira/codex-chatgpt-web/releases/download/v6.2.1.2/codex-web-gpt-6.2.1.2-mac-arm64.dmg"><img src="assets/readme/download-macos.svg" width="224" height="64" alt="macOS · Apple silicon"></a>&nbsp;
-  <a href="https://github.com/gustavocardosomoreira/codex-chatgpt-web/releases/download/v6.2.1.2/codex-web-gpt-6.2.1.2-linux-x64.AppImage"><img src="assets/readme/download-linux.svg" width="224" height="64" alt="Linux · x64"></a>
+  <a href="https://github.com/gustavocardosomoreira/codex-chatgpt-web/releases/download/v6.2.1.3/codex-web-gpt-6.2.1.3-win-x64.exe"><img src="assets/readme/download-windows.svg" width="224" height="64" alt="Windows · x64"></a>&nbsp;
+  <a href="https://github.com/gustavocardosomoreira/codex-chatgpt-web/releases/download/v6.2.1.3/codex-web-gpt-6.2.1.3-mac-arm64.dmg"><img src="assets/readme/download-macos.svg" width="224" height="64" alt="macOS · Apple silicon"></a>&nbsp;
+  <a href="https://github.com/gustavocardosomoreira/codex-chatgpt-web/releases/download/v6.2.1.3/codex-web-gpt-6.2.1.3-linux-x64.AppImage"><img src="assets/readme/download-linux.svg" width="224" height="64" alt="Linux · x64"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/gustavocardosomoreira/codex-chatgpt-web/releases/download/v6.2.1.2/codex-web-gpt-6.2.1.2-mac-x64.dmg">macOS Intel</a> · <a href="https://github.com/gustavocardosomoreira/codex-chatgpt-web/releases/latest">すべてのリリース</a>
+  <a href="https://github.com/gustavocardosomoreira/codex-chatgpt-web/releases/download/v6.2.1.3/codex-web-gpt-6.2.1.3-mac-x64.dmg">macOS Intel</a> · <a href="https://github.com/gustavocardosomoreira/codex-chatgpt-web/releases/latest">すべてのリリース</a>
 </p>
 
 <p align="center">

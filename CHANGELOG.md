@@ -2,6 +2,18 @@
 
 Fork releases use the upstream version followed by a revision number. For example, `6.2.1.2` is the second fork release based on upstream `6.2.1`. The package manifests use the three-component upstream version required by the packaging tooling.
 
+## 6.2.1.3
+
+### Smoke Test
+
+- Select a supported model visible in the picker when GPT-5.6 is unavailable.
+- Verify the version shown in the Latest header before sending a smoke message.
+- Capture picker diagnostics on smoke model selection failures.
+
+### Dependencies
+
+- Update dependency versions flagged by the release audits, including cross-spawn and the launcher build tools.
+
 ## 6.2.1.2
 
 ### Codex setup

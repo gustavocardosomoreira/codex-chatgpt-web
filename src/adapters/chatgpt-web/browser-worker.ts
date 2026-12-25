@@ -102,7 +102,7 @@ import {
 } from "../../launcher-browser-host";
 import { checkChatGptWebTransport } from "./transport-budget";
 import { LauncherBrowserHelperClient } from "./launcher-helper-client";
-import { assertChatGptModelFamily, chatGptModelFamilyMatches, hasConfirmedLockedInstant, selectChatGptModelFamily } from "./model-selection";
+import { assertChatGptModelFamily, chatGptModelFamilyMatches, hasConfirmedLockedInstant, selectChatGptModelFamily, selectChatGptSmokeModel } from "./model-selection";
 import { MAX_CHATGPT_BROWSER_TABS } from "./concurrency";
 import {
   ChatGptCompactionHandoffAccepted,
@@ -1560,7 +1560,7 @@ class ChatGptBrowserDiagnostics {
       const sequence = String(++this.sequence).padStart(2, "0");
       const stem = `${sequence}-${browserDiagnosticCheckpoint(checkpoint)}`;
       const includeScreenshot = process.env.CODEX_CHATGPT_WEB_BROWSER_DIAGNOSTICS === "1";
-      const failed = /turn-failed|response-stalled|capability-inspection-failed/.test(checkpoint);
+      const failed = /turn-failed|response-stalled|capability-inspection-failed|smoke-model-selection-failed/.test(checkpoint);
       const [screenshotResult, stateResult, structureResult, interactionResult, variantsResult] = await Promise.allSettled([
         includeScreenshot
           ? page.screenshot({ animations: "disabled", caret: "hide", timeout: 5_000, type: "png" })
@@ -3988,16 +3988,39 @@ export class ChatGptBrowserWorker {
 
   private async smokeTestExclusive(abortSignal?: AbortSignal): Promise<{ effort: string; response: string }> {
     const page = await this.ensurePage();
+    const traceId = `smoke_${randomUUID().replaceAll("-", "")}`;
     await this.prepareChatSurface(page, undefined, abortSignal);
     const control = await waitForChatGptEffortControl(page, { signal: abortSignal });
     let account = { solAvailable: false, extraHighAvailable: false, proAvailable: false };
+    let modelFamily: "5.6" | "6" | "6.2" | undefined;
     if (control) {
       try {
         // Smoke owns its model selection; capability inspection only reads the resulting range.
         const activation = await activateChatGptEffortMenu(page, control);
         abortSignal?.throwIfAborted();
-        const selected = await selectChatGptModelFamily(activation, "5.6", () => activateChatGptEffortMenu(page, control));
+        modelFamily = await selectChatGptSmokeModel(
+          activation,
+          () => activateChatGptEffortMenu(page, control),
+          () => page.keyboard.press("Escape"),
+        );
+        const selected = await activateChatGptEffortMenu(page, control);
         account = await readChatGptEffortCapabilities(selected, { signal: abortSignal });
+      } catch (error) {
+        // Preserve the picker evidence before Escape closes the menu.
+        if (this.config && !abortSignal?.aborted) {
+          try {
+            const diagnostics = new ChatGptBrowserDiagnostics(
+              traceId,
+              this.config.browserDiagnosticsPath ?? join(getConfigDir(), "diagnostics", "browser-turns"),
+              this.config.appName,
+            );
+            await diagnostics.capture(page, "smoke-model-selection-failed", error);
+            diagnostics.finish("failed");
+          } catch (diagnosticError) {
+            console.warn(`[chatgpt-web] smoke diagnostics unavailable: ${String(diagnosticError)}`);
+          }
+        }
+        throw error;
       } finally {
         await page.keyboard.press("Escape").catch(() => {});
       }
@@ -4008,11 +4031,10 @@ export class ChatGptBrowserWorker {
     const modelId = account.solAvailable ? CHATGPT_WEB_MODEL_ID : CHATGPT_WEB_LUNA_MODEL_ID;
     const reasoning = account.solAvailable ? "high" : "low";
     const mode = resolveChatGptWebModelMode(modelId, reasoning, capabilities);
-    const traceId = `smoke_${randomUUID().replaceAll("-", "")}`;
     const response = await this.runBrowserTurn({
       traceId,
       modelId,
-      modelFamily: account.solAvailable ? "5.6" : undefined,
+      modelFamily: account.solAvailable ? modelFamily : undefined,
       reasoning,
       capabilities,
       prepare: async () => ({ text: CHATGPT_SMOKE_TEXT, images: [], release: () => {} }),
